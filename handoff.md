@@ -140,6 +140,20 @@ python3 probe_bt2152.py --addr TCPIP0::169.254.4.61::inst0::INSTR
 
 兩批皆通過 `py_compile` 與 offscreen `--selftest`；Opus 另用 MockInstrument 整合腳本驗過關鍵路徑。**尚未真機驗證。**
 
+## 優化與複審（2026-12-02，已合併 PR #1，`main` @ `ab000ab`）
+
+流程：Codex(astra, low) 審查 → Opus 評論 → Opus 寫規格 → Codex 實作 → Opus 驗收。`--selftest` 在缺 pyvisa 環境以假模組＋offscreen 跑過（四組通過）；**GUI 與真機皆未驗證**。
+
+| commit | 內容 |
+|---|---|
+| `604604f` | 繪圖更新以 100ms QTimer 合併（`_schedule_plot`）；OCV 後新增通道與時間軸長度不符者不繪；測試時長改 `time.monotonic()`；hover 讀 `_plot_times`（上次繪圖快照，免加鎖）；`closeEvent` 不再在 GUI 執行緒等 `fetch_thread`（交給 `stop_test` 背景處理） |
+| `30f854a` | 停止期間通訊 fatal 導致跳過補抓時補一則 note（「停止補抓略過」）；溫度 log 落後電壓時警告一次（NaN 補位、不回填，`_temp_short_warned`）；`_on_close_stopped` 在 `inst.close()` 前 `wait()` OCV/校準/搜尋執行緒；selftest (2) 補斷言 |
+| `ba256e0`/`ab000ab` | `.DS_Store` 移出版控並加入 `.gitignore` |
+
+- 已知未處理：溫度落後時 offset 與電壓共用、不回填（僅警告，待真機確認是否會發生）；改顏色/線寬仍整圖重建（#6，等實際卡頓再做）；若使用者在 `_on_stopped` 警告對話框期間按「開始測試」，關窗時 `fetch_thread` 仍可能在跑（需 `_closing` 旗標，刻意不做）。
+- 上方「複審中提出但刻意不修」的「追平積欠資料重複重繪」與「closeEvent 的 wait 阻塞 GUI」已由 `604604f` 處理（`inst.close()` 仍在 GUI 執行緒）。
+- 分支：`my-project`、`claude/clever-albattani-89w6hx` 已刪；後者的 `.gitignore` commit 已用 `ab000ab` 重做。
+
 ### 待辦
 
 - **目前狀態（2026-11-11）**：第 3 批中「不需真機即可實作」的 #9（`0f6aae1`）、#11（`5a557bd`）、#10（`66ded34`）已 commit 並 push，皆經 Opus 審查、`--selftest` 通過，但**全部未經真機驗證**。#9／#10／#11 的實作決定與真機待確認項見下方各條目。尚未做：#6、C 策略（需真機／使用者決策）、第 4 批真機流程；做完後再跑 `/codex-review:code` 整檔複審。
