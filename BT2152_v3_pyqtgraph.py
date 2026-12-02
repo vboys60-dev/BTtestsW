@@ -418,6 +418,7 @@ class FetchThread(QThread):
         self.expected_total_points = expected_total_points
         self._error_streak = 0
         self._temp_error_streak = 0
+        self._temp_short_warned = False  # 溫度 log 落後只警告一次，避免每批洗版
         self._fatal_error = False
         self._csv_error = False
         self._fatal_notified = False  # GUI 已對 fatal 彈過提示（停止時據此決定是否補報）
@@ -547,6 +548,13 @@ class FetchThread(QThread):
                     t_val = temp_vals[pt_idx] if pt_idx < len(temp_vals) else None
                     self.temp_data.append(float('nan') if t_val is None else t_val)
 
+        # 溫度 log 落後時本批補 NaN 且之後不回填（offset 與電壓共用）；查詢例外已另行警告，不重複。
+        if (self.fetch_temp and not self._temp_short_warned
+                and self._temp_error_streak == 0 and len(temp_vals) < points_to_read):
+            self._temp_short_warned = True
+            self.error_signal.emit(
+                f"溫度 log 落後電壓 log（本批缺 {points_to_read - len(temp_vals)} 點，已補 NaN、不回填）；"
+                "後續落後不再提示")
         if self.fetch_temp and temp_vals:
             last_valid = temp_vals[-1]
             self.temp_signal.emit(last_valid if last_valid is not None else float('nan'))
@@ -2021,6 +2029,11 @@ class BT2152App(QMainWindow):
                     except Exception as e:
                         notes.append(("停止補抓失敗", f"最後資料可能未完整擷取：\n{e}"))
                         if ft._csv_error: csv_reported.append(True)
+            # 停止期間發生的通訊 fatal 也會被 on_fetch_fatal 忽略，且非手動停止不補抓，在這裡補報。
+            if (ft is not None and csv_file is not None and ft.csv_file is csv_file
+                    and ft._fatal_error and not ft._csv_error
+                    and not ft._fatal_notified and not manual):
+                notes.append(("停止補抓略過", "停止時擷取通訊失敗，最後一段資料可能未擷取，CSV 可能不完整。"))
             # 停止期間發生的 CSV fatal 會被 on_fetch_fatal 忽略，在這裡補報。
             if ft is not None and ft._csv_error and not ft._fatal_notified and not csv_reported:
                 notes.append(("CSV 寫入失敗", "停止前最後一批資料寫入 CSV 失敗，檔案可能不完整。"))
@@ -2125,6 +2138,11 @@ class BT2152App(QMainWindow):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
             self._close_csv_file(warn=False)
+        # 非同步停止期間使用者仍可能啟動搜尋／OCV／校準；必須在關閉 VISA session 與 _force_close 之前等它們結束。
+        for name in ('ocv_thread', 'insitu_thread', 'search_thread'):
+            thread = getattr(self, name, None)
+            if thread is not None and thread.isRunning():
+                thread.wait()
         if self.inst is not None:
             try:
                 self.inst.close()
@@ -2489,7 +2507,12 @@ def _selftest_fetch_alignment():
 
     # (2) 溫度落後：不足的點補 NaN，長度仍須一致
     t = make_thread(_LaggingTempInst(), [1, 2])
+    lag_errors = []
+    t.error_signal.connect(lag_errors.append)
     assert t._fetch_once() is True
+    assert len(lag_errors) == 1 and "落後" in lag_errors[0], lag_errors
+    t._fetch_once()                       # 已無新點，不得再發警告
+    assert len(lag_errors) == 1, lag_errors
     check_invariant(t, 3)
     assert t.temp_data[0] == 25.0
     assert math.isnan(t.temp_data[1]) and math.isnan(t.temp_data[2])
