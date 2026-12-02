@@ -818,6 +818,7 @@ class BT2152App(QMainWindow):
         self.lines_v = {}  # 通道 -> 電壓 Line2D，供增量更新繪圖
         self.lines_i = {}  # 通道 -> 電流 Line2D，供增量更新繪圖
         self._plotted_channels = set()
+        self._plot_times = []  # 上次 update_plot 實際繪出的時間軸；hover 用它 (#5)
         self.line_temp = None  # 外部溫度 Line2D，供增量更新繪圖
 
         self.hover_line_a = None  # 圖A 游標對照線 (setup_ui 中建立)
@@ -1374,7 +1375,7 @@ class BT2152App(QMainWindow):
     def _update_test_progress(self):
         if self.test_start_time is None or not self.test_duration:
             return
-        elapsed = time.time() - self.test_start_time
+        elapsed = time.monotonic() - self.test_start_time
         percent = min(100, int(elapsed / self.test_duration * 100))
         self.progress_bar.setValue(percent)
         if elapsed >= self.test_duration:
@@ -1405,8 +1406,7 @@ class BT2152App(QMainWindow):
             self._on_leave()
             return
 
-        with self.data_lock:
-            times = list(self.time_data)
+        times = self._plot_times  # 與曲線 xData 同一份快照 (#5)
         if not times:
             return
 
@@ -1759,6 +1759,7 @@ class BT2152App(QMainWindow):
         self.lines_v = {}
         self.lines_i = {}
         self._plotted_channels = None  # 下一次更新必須重建曲線
+        self._plot_times = []
         self.line_temp = None
         self.lbl_temp_value.setText("外部溫度: N/A")
         self.current_interval = interval
@@ -1833,7 +1834,7 @@ class BT2152App(QMainWindow):
             self.time_data, self.v_data, self.i_data, self.temp_data,
             expected_total_points=expected_total_points
         )
-        self.fetch_thread.update_signal.connect(lambda: self.update_plot(force_redraw=False))
+        self.fetch_thread.update_signal.connect(self._schedule_plot)
         self.fetch_thread.error_signal.connect(self.on_fetch_error)
         self.fetch_thread.fatal_signal.connect(self.on_fetch_fatal)
         self.fetch_thread.completed_signal.connect(self.on_fetch_completed)
@@ -1841,12 +1842,22 @@ class BT2152App(QMainWindow):
         self.fetch_thread.start()
         log.info("測試開始 通道數=%d csv=%s", len(self.active_channels), filepath)
 
-        self.test_start_time = time.time()
+        self.test_start_time = time.monotonic()
         self.progress_bar.setValue(0)
         if self.test_duration:
             self.progress_timer.start(1000)
         else:
             self.progress_timer.stop()
+
+    def _schedule_plot(self):
+        # 合併短時間內連續的更新訊號 (補抓/收尾時會連發)，每 ~100ms 最多重繪一次
+        if not getattr(self, '_plot_pending', False):
+            self._plot_pending = True
+            QTimer.singleShot(100, self._run_scheduled_plot)
+
+    def _run_scheduled_plot(self):
+        self._plot_pending = False
+        self.update_plot(force_redraw=False)
 
     def update_plot(self, force_redraw=False):
         """
@@ -1866,15 +1877,22 @@ class BT2152App(QMainWindow):
         # 只繪製「已啟用 且 使用者勾選要顯示於圖表」的通道；不影響資料記錄/CSV (仍以 active_channels 為準)
         target_channels = [ch for ch in self.active_channels if self.channel_display.get(ch, True)]
 
-        channels_changed = self._plotted_channels != set(target_channels)
         temp_line_mismatch = show_temp != (self.line_temp is not None)
-        need_full_rebuild = force_redraw or channels_changed or temp_line_mismatch
 
         with self.data_lock:
             time_snapshot = list(self.time_data)
             v_snapshot = {ch: list(self.v_data[ch]) for ch in target_channels}
             i_snapshot = {ch: list(self.i_data[ch]) for ch in target_channels}
             temp_snapshot = list(self.temp_data)
+
+        # OCV 偵測後 active_channels 可能多出沒有資料的通道，長度與時間軸不符者不繪製
+        n = len(time_snapshot)
+        target_channels = [ch for ch in target_channels
+                           if (not self.fetched_v or len(v_snapshot[ch]) == n)
+                           and (not self.fetched_i or len(i_snapshot[ch]) == n)]
+        self._plot_times = time_snapshot
+        need_full_rebuild = (force_redraw or temp_line_mismatch
+                             or self._plotted_channels != set(target_channels))
 
         if need_full_rebuild:
             self.plot_item_a.clear()
@@ -2081,19 +2099,15 @@ class BT2152App(QMainWindow):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 event.ignore()
                 return
-        # 四個背景執行緒都要收乾淨，否則關窗時會出現 QThread: Destroyed while thread is still running
+        # 背景執行緒都要收乾淨，否則關窗時會出現 QThread: Destroyed while thread is still running
         # 先等其他工作自然結束；不可取消 OCV／校準，否則關窗失敗後不會收到完成 signal。
-        for name in ('ocv_thread', 'insitu_thread', 'search_thread', 'fetch_thread'):
+        # fetch_thread 由下方 stop_test 在背景 stop()+wait()，完成後 _on_close_stopped 才設 _force_close。
+        for name in ('ocv_thread', 'insitu_thread', 'search_thread'):
             thread = getattr(self, name, None)
             if thread is None or not thread.isRunning():
                 continue
-            if name == 'fetch_thread':
-                self.progress_timer.stop()
-                thread.stop()
             if not thread.wait(5000):
-                detail = ("已要求停止擷取並停用自動停止，儀器可能仍在測試；請按「中斷測試」或稍後重試關閉。"
-                          if name == 'fetch_thread' else "原工作未取消，請等工作完成後重試關閉。")
-                QMessageBox.warning(self, "無法關閉", f"{name} 尚未結束，已保留 CSV 與儀器連線；{detail}")
+                QMessageBox.warning(self, "無法關閉", f"{name} 尚未結束，已保留 CSV 與儀器連線；原工作未取消，請等工作完成後重試關閉。")
                 event.ignore()
                 return
         # 上面的確認對話框跑過巢狀事件迴圈，期間可能已有停止作業（如自動停止）啟動。
