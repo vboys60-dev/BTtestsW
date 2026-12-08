@@ -1790,7 +1790,7 @@ class BT2152App(QMainWindow):
         # CSV 先開：路徑不可寫時儀器還沒開始量測，直接退回即可，不會留下「儀器在跑但沒有
         # fetch_thread」的死狀態。檔案在測試期間保持開啟，避免每筆資料都重新開關（長測可達數十萬筆）。
         try:
-            self.csv_file = open(filepath, mode='w', newline='')
+            self.csv_file = open(filepath, mode='w', newline='', encoding='utf-8-sig')
         except OSError as e:
             self.csv_file = None
             QMessageBox.critical(self, "無法建立 CSV", f"{filepath}\n{e}")
