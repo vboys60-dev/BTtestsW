@@ -47,7 +47,13 @@ def _setup_logging():
     """
     if log.handlers:
         return
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    # 打包成執行檔(PyInstaller)時 __file__ 指向啟動時解壓的暫存目錄，
+    # 結束即刪除；改用 exe 所在資料夾，日誌才會保留。
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    d = os.path.join(base, "logs")
     try:
         os.makedirs(d, exist_ok=True)
         h = logging.handlers.RotatingFileHandler(
