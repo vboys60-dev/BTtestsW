@@ -1,4 +1,7 @@
 PyQt5
 pyqtgraph
 pyvisa
+pyvisa-py
+pyserial
+pyusb
 numpy

@@ -44,6 +44,24 @@ def _app_base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _visa_backend():
+    """選擇 VISA 後端。
+
+    Windows ARM 上以 x64 模擬執行時，載入 NI-VISA 的 x64 DLL 會 access violation
+    （原生崩潰，無法用 try/except 攔截），所以 ARM 一律改用純 Python 的 pyvisa-py。
+    可用環境變數 BT2152_VISA_BACKEND 覆寫（例如 "@py" 或 "" 代表系統預設）。
+    """
+    env = os.environ.get("BT2152_VISA_BACKEND")
+    if env is not None:
+        return env
+    if sys.platform == "win32":
+        arch = (os.environ.get("PROCESSOR_ARCHITEW6432")
+                or os.environ.get("PROCESSOR_ARCHITECTURE") or "")
+        if arch.upper() == "ARM64":
+            return "@py"
+    return ""
+
+
 def _setup_logging():
     """背景錯誤記錄器：寫到 logs/bt2152.log（1MB x 5 份輪替）。
 
@@ -70,8 +88,8 @@ def _setup_logging():
     h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(threadName)s] %(message)s"))
     log.addHandler(h)
     log.setLevel(logging.INFO)
-    log.info("=== 啟動 python=%s pyvisa=%s pyqtgraph=%s ===",
-             sys.version.split()[0], pyvisa.__version__, pg.__version__)
+    log.info("=== 啟動 python=%s pyvisa=%s pyqtgraph=%s visa後端=%r ===",
+             sys.version.split()[0], pyvisa.__version__, pg.__version__, _visa_backend())
 
     def _sys_hook(t, v, tb):
         log.critical("未處理例外", exc_info=(t, v, tb))   # 執行緒名稱在日誌格式裡
@@ -812,8 +830,9 @@ class BT2152App(QMainWindow):
         self.setStyleSheet(DARK_QSS)
 
         try:
-            self.rm = pyvisa.ResourceManager()
+            self.rm = pyvisa.ResourceManager(_visa_backend())
         except Exception:
+            log.exception("VISA ResourceManager 建立失敗")
             self.rm = None
         self.inst = None
         self._cal_valid = False  # #10 未經真機驗證：僅本次連線校準成功後可測試。
