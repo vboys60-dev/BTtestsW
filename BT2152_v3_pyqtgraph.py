@@ -38,6 +38,12 @@ import pyqtgraph as pg
 log = logging.getLogger("bt2152")
 
 
+def _app_base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def _setup_logging():
     """背景錯誤記錄器：寫到 logs/bt2152.log（1MB x 5 份輪替）。
 
@@ -2700,9 +2706,24 @@ if __name__ == "__main__":
 
     try:
         _setup_logging()
+        _log = logging.getLogger("bt2152")
+        # 原生崩潰（無 Python 例外）時，把 traceback 寫進 faulthandler.log
+        try:
+            import faulthandler
+            _fh = open(os.path.join(_app_base_dir(), "faulthandler.log"), "w")
+            faulthandler.enable(file=_fh, all_threads=True)
+        except Exception:
+            pass
+        # Windows ARM（x64 模擬）上 Qt 的 OpenGL/ANGLE 可能崩潰；本程式只用 QWidget，改走軟體渲染
+        if sys.platform == "win32":
+            os.environ.setdefault("QT_OPENGL", "software")
+        _log.info("步驟1: 建立 QApplication")
         app = QApplication(sys.argv)
+        _log.info("步驟2: 建立主視窗")
         window = BT2152App()
+        _log.info("步驟3: 顯示主視窗")
         window.show()
+        _log.info("步驟4: 進入事件迴圈")
         rc = app.exec_()
     except Exception:
         # --noconsole 打包後沒有主控台，啟動失敗會無聲消失；把錯誤寫檔並彈窗。
