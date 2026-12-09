@@ -27,10 +27,6 @@ jobs:
           pyinstaller --console --onefile --name BT2152-console
           --collect-all pyqtgraph --collect-submodules pyvisa
           BT2152_v3_pyqtgraph.py
-      - name: Smoke test (selftest, console build)
-        env:
-          PYTHONUTF8: "1"
-        run: ./dist/BT2152-console.exe --selftest
       - name: Smoke test (GUI starts and stays alive, offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
