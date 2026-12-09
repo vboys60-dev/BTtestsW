@@ -44,22 +44,47 @@ def _app_base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def _visa_backend():
-    """選擇 VISA 後端。
+_VISA_BACKEND_CACHE = None
 
-    Windows ARM 上以 x64 模擬執行時，載入 NI-VISA 的 x64 DLL 會 access violation
-    （原生崩潰，無法用 try/except 攔截），所以 ARM 一律改用純 Python 的 pyvisa-py。
-    可用環境變數 BT2152_VISA_BACKEND 覆寫（例如 "@py" 或 "" 代表系統預設）。
+
+def _native_visa_ok():
+    """在子程序試載入系統 VISA；崩潰（access violation）只會殺掉子程序，不影響主程式。"""
+    import subprocess
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--visa-probe"]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--visa-probe"]
+    kw = {}
+    if sys.platform == "win32":
+        kw["creationflags"] = 0x08000000      # CREATE_NO_WINDOW
+    try:
+        r = subprocess.run(cmd, timeout=30, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, **kw)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _visa_backend():
+    """選擇 VISA 後端（結果會快取）。
+
+    系統 VISA（NI-VISA / Keysight IO Libraries）的 DLL 在 Windows ARM 的 x64 模擬下，
+    或安裝不完整時，載入會 access violation（原生崩潰，try/except 攔不到）。
+    所以先在子程序探測：能正常載入就用系統 VISA（支援 USB/GPIB/LAN），
+    否則退回純 Python 的 pyvisa-py（"@py"，LAN 可用）。
+    可用環境變數 BT2152_VISA_BACKEND 強制指定（"@py"、DLL 路徑，或空字串代表系統預設）。
     """
+    global _VISA_BACKEND_CACHE
+    if _VISA_BACKEND_CACHE is not None:
+        return _VISA_BACKEND_CACHE
     env = os.environ.get("BT2152_VISA_BACKEND")
     if env is not None:
-        return env
-    if sys.platform == "win32":
-        arch = (os.environ.get("PROCESSOR_ARCHITEW6432")
-                or os.environ.get("PROCESSOR_ARCHITECTURE") or "")
-        if arch.upper() == "ARM64":
-            return "@py"
-    return ""
+        _VISA_BACKEND_CACHE = env
+    elif sys.platform != "win32":
+        _VISA_BACKEND_CACHE = ""
+    else:
+        _VISA_BACKEND_CACHE = "" if _native_visa_ok() else "@py"
+    return _VISA_BACKEND_CACHE
 
 
 def _setup_logging():
@@ -88,8 +113,9 @@ def _setup_logging():
     h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(threadName)s] %(message)s"))
     log.addHandler(h)
     log.setLevel(logging.INFO)
-    log.info("=== 啟動 python=%s pyvisa=%s pyqtgraph=%s visa後端=%r ===",
-             sys.version.split()[0], pyvisa.__version__, pg.__version__, _visa_backend())
+    log.info("=== 啟動 python=%s pyvisa=%s pyqtgraph=%s arch=%s ===",
+             sys.version.split()[0], pyvisa.__version__, pg.__version__,
+             os.environ.get("PROCESSOR_ARCHITECTURE"))
 
     def _sys_hook(t, v, tb):
         log.critical("未處理例外", exc_info=(t, v, tb))   # 執行緒名稱在日誌格式裡
@@ -830,7 +856,9 @@ class BT2152App(QMainWindow):
         self.setStyleSheet(DARK_QSS)
 
         try:
-            self.rm = pyvisa.ResourceManager(_visa_backend())
+            _be = _visa_backend()
+            log.info("VISA 後端: %r", _be)
+            self.rm = pyvisa.ResourceManager(_be)
         except Exception:
             log.exception("VISA ResourceManager 建立失敗")
             self.rm = None
@@ -2715,6 +2743,9 @@ def _selftest_fetch_alignment():
 
 
 if __name__ == "__main__":
+    if "--visa-probe" in sys.argv:         # 子程序探測：載入系統 VISA，崩潰則由父程序判讀
+        pyvisa.ResourceManager("")
+        sys.exit(0)
     if "--selftest" in sys.argv:
         _app = QApplication(sys.argv)     # QThread 物件需要 QApplication
         _selftest_wire_res()
