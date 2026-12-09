@@ -2767,6 +2767,17 @@ if __name__ == "__main__":
         # Windows ARM（x64 模擬）上 Qt 的 OpenGL/ANGLE 可能崩潰；本程式只用 QWidget，改走軟體渲染
         if sys.platform == "win32":
             os.environ.setdefault("QT_OPENGL", "software")
+        # 高解析度螢幕：啟用 Qt 高 DPI 縮放，字體與控制項隨 Windows 顯示縮放比例放大
+        # （QSS 的 px 字級在 4K 螢幕上否則會小到看不清）。必須在建立 QApplication 前設定。
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+        os.environ.setdefault("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough")
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+        except AttributeError:
+            pass        # Qt < 5.14 無此 API
         _log.info("步驟1: 建立 QApplication")
         app = QApplication(sys.argv)
         _log.info("步驟2: 建立主視窗")
