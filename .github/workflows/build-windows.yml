@@ -28,7 +28,23 @@ jobs:
           --collect-all pyqtgraph --collect-submodules pyvisa
           BT2152_v3_pyqtgraph.py
       - name: Smoke test (selftest, console build)
+        env:
+          PYTHONUTF8: "1"
         run: ./dist/BT2152-console.exe --selftest
+      - name: Smoke test (GUI starts and stays alive, offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: |
+          $p = Start-Process -FilePath ./dist/BT2152-console.exe -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Write-Host "EXITED with code $($p.ExitCode)"
+            Get-Content err.txt, out.txt, dist/crash.log -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Write-Host "GUI still running after 15s - OK"
+          Stop-Process -Id $p.Id -Force
       - uses: actions/upload-artifact@v4
         with:
           name: BT2152-windows
