@@ -19,12 +19,12 @@ jobs:
       - run: pip install -r requirements.txt pyinstaller
       - name: Build (windowed)
         run: >
-          pyinstaller --noconsole --onefile --name BT2152
+          pyinstaller --noconsole --onedir --noconfirm --name BT2152
           --collect-all pyqtgraph --collect-submodules pyvisa --collect-submodules pyvisa_py --collect-submodules usb --copy-metadata pyvisa-py
           BT2152_v3_pyqtgraph.py
       - name: Build (console, for debugging)
         run: >
-          pyinstaller --console --onefile --name BT2152-console
+          pyinstaller --console --onedir --noconfirm --name BT2152-console
           --collect-all pyqtgraph --collect-submodules pyvisa --collect-submodules pyvisa_py --collect-submodules usb --copy-metadata pyvisa-py
           BT2152_v3_pyqtgraph.py
       - name: Smoke test (GUI starts and stays alive, offscreen)
@@ -32,11 +32,11 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTHONUTF8: "1"
         run: |
-          $p = Start-Process -FilePath ./dist/BT2152-console.exe -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          $p = Start-Process -FilePath ./dist/BT2152-console/BT2152-console.exe -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
           Start-Sleep -Seconds 15
           if ($p.HasExited) {
             Write-Host "EXITED with code $($p.ExitCode)"
-            Get-Content err.txt, out.txt, dist/crash.log -ErrorAction SilentlyContinue
+            Get-Content err.txt, out.txt, dist/BT2152-console/crash.log -ErrorAction SilentlyContinue
             exit 1
           }
           Write-Host "GUI still running after 15s - OK"
@@ -45,5 +45,5 @@ jobs:
         with:
           name: BT2152-windows
           path: |
-            dist/BT2152.exe
-            dist/BT2152-console.exe
+            dist/BT2152
+            dist/BT2152-console
