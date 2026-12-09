@@ -20,12 +20,12 @@ jobs:
       - name: Build (windowed)
         run: >
           pyinstaller --noconsole --onefile --name BT2152
-          --collect-all pyqtgraph --collect-submodules pyvisa
+          --collect-all pyqtgraph --collect-submodules pyvisa --collect-submodules pyvisa_py --collect-submodules usb --copy-metadata pyvisa-py
           BT2152_v3_pyqtgraph.py
       - name: Build (console, for debugging)
         run: >
           pyinstaller --console --onefile --name BT2152-console
-          --collect-all pyqtgraph --collect-submodules pyvisa
+          --collect-all pyqtgraph --collect-submodules pyvisa --collect-submodules pyvisa_py --collect-submodules usb --copy-metadata pyvisa-py
           BT2152_v3_pyqtgraph.py
       - name: Smoke test (GUI starts and stays alive, offscreen)
         env:
