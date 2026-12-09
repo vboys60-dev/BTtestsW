@@ -2698,8 +2698,28 @@ if __name__ == "__main__":
         _selftest_fetch_alignment()
         sys.exit(0)
 
-    _setup_logging()
-    app = QApplication(sys.argv)
-    window = BT2152App()
-    window.show()
-    sys.exit(app.exec_())
+    try:
+        _setup_logging()
+        app = QApplication(sys.argv)
+        window = BT2152App()
+        window.show()
+        rc = app.exec_()
+    except Exception:
+        # --noconsole 打包後沒有主控台，啟動失敗會無聲消失；把錯誤寫檔並彈窗。
+        import traceback
+        msg = traceback.format_exc()
+        base = (os.path.dirname(os.path.abspath(sys.executable))
+                if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
+        try:
+            with open(os.path.join(base, "crash.log"), "w", encoding="utf-8") as f:
+                f.write(msg)
+        except OSError:
+            pass
+        try:
+            _a = QApplication.instance() or QApplication(sys.argv)
+            QMessageBox.critical(None, "BT2152 啟動失敗", msg[-1500:])
+        except Exception:
+            pass
+        sys.exit(1)
+    sys.exit(rc)

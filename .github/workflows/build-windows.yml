@@ -17,9 +17,21 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt pyinstaller
-      - name: Build
-        run: pyinstaller --noconsole --onefile --name BT2152 BT2152_v3_pyqtgraph.py
+      - name: Build (windowed)
+        run: >
+          pyinstaller --noconsole --onefile --name BT2152
+          --collect-all pyqtgraph --collect-submodules pyvisa
+          BT2152_v3_pyqtgraph.py
+      - name: Build (console, for debugging)
+        run: >
+          pyinstaller --console --onefile --name BT2152-console
+          --collect-all pyqtgraph --collect-submodules pyvisa
+          BT2152_v3_pyqtgraph.py
+      - name: Smoke test (selftest, console build)
+        run: ./dist/BT2152-console.exe --selftest
       - uses: actions/upload-artifact@v4
         with:
           name: BT2152-windows
-          path: dist/BT2152.exe
+          path: |
+            dist/BT2152.exe
+            dist/BT2152-console.exe
