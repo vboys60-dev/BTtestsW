@@ -149,18 +149,18 @@
 | 指令 | 說明 |
 |---|---|
 | `STAT:ALARm[:EVENt]?` | 讀取(並清除)Alarm事件暫存器 |
-| `STAT:ALARm:CONDiton?` | 讀取Alarm條件暫存器（OVP/OCP/UVP綜合，不清除） |
+| `STAT:ALAR:COND?` | 讀取Alarm條件暫存器（OVP/OCP/UVP綜合，不清除；手冊標題 `CONDiton` 為排版錯字；語法樹與範例（L762、L1810）為 `CONDition`） |
 | `STAT:ALARm:ENABle <value>` / `?` | 設定/查詢哪些bit回報到Status Byte（binary-weighted） |
-| `STAT:ALARm:CONDiton:CURRent?` | 各通道OCP條件位元（32-bit，bit0=ch1…bit31=ch32） |
-| `STAT:ALARm:CONDiton:VOLTage?` | 各通道OVP條件位元 |
-| `STAT:ALARm:CONDiton:VOLTage:UNDer?` | 各通道UVP條件位元 |
+| `STAT:ALAR:COND:CURR?` | 各通道OCP條件位元（32-bit，bit0=ch1…bit31=ch32） |
+| `STAT:ALAR:COND:VOLT?` | 各通道OVP條件位元 |
+| `STAT:ALAR:COND:VOLT:UND?` | 各通道UVP條件位元 |
 | `STAT:OPERation[:EVENt]?` | 讀取(並清除)Standard Operation事件暫存器 |
 | `STAT:OPERation:CONDition?` | 讀取Operation條件暫存器（bit0=Calibrating,1=WarmUp,2=EmergencyStop,4=Measuring,8=ConfigChanged,9=Inhibit,12=溫度不穩,13=GlobalError） |
 | `STAT:OPERation:ENABle <value>` / `?` | 設定/查詢Operation enable暫存器 |
 
 **保護事件清除流程（重要，供 code review 核對錯誤處理邏輯）**：
 1. `STAT:ALARm:EVENt?` → 讀取即清除事件位元，回傳值：OV=1, OC=2, UV=512
-2. `STAT:ALARm:CONDiton:CURRent?` / `...VOLTage?` / `...VOLTage:UNDer?` → 確認故障源是否已排除（非0=仍存在）
+2. `STAT:ALAR:COND:CURR?` / `STAT:ALAR:COND:VOLT?` / `STAT:ALAR:COND:VOLT:UND?` → 確認故障源是否已排除（非0=仍存在）
 3. 確認排除後送 `OUTPut:PROTection:CLEar` → 清除前面板 Error 燈
 4. 一般命令錯誤（非保護事件）用 `SYSTem:ERRor?` 逐筆讀取並清除，回傳0代表 queue 已空
 
@@ -179,7 +179,7 @@
 ## 與 v3 程式碼的落差檢查重點（供之後 code review 使用）
 
 1. **`*RST` 完成時間**：手冊要求「至少等待4秒，IO timeout 設 >4秒」——需確認 v3 送 `*RST`（若有）或依賴預設值時，pyvisa 的 timeout 設定是否足夠。目前 grep 未見 v3 直接送 `*RST`。
-2. **保護事件清除流程**：v3 目前的 grep 結果中沒看到 `STATus:ALARm:*` / `OUTPut:PROTection:CLEar` 的使用——若程式沒有處理 OVP/UVP/OCP 保護事件（只靠使用者手動於前面板清除），屬已知限制，可在 review 時對照 handoff.md 的「已知限制」章節確認是否要補。
+2. **保護事件清除流程**：v3 目前的 grep 結果中沒看到 `STATus:ALARm:*` / `OUTPut:PROTection:CLEar` 的使用——若程式沒有處理 OVP/UVP/OCP 保護事件（只能送 `OUTPut:PROTection:CLEar`，前面板無法清除（手冊 L1234）），屬已知限制，可在 review 時對照 handoff.md 的「已知限制」章節確認是否要補。
 3. **`SYSTem:ERRor?` 未使用**：v3 grep 未見送出此指令，代表指令層級錯誤（非保護事件）目前完全依賴 pyvisa exception / timeout，SCPI error queue 從未被讀取或清除——長時間測試若累積 error queue 溢位（`-350`）不會被察覺。
 4. **`FETC:*:LOG?` 的 8192 值上限**：ASCII log 查詢單次最多回傳 8192 個值；v3 用 `FETC:CURR:LOG?` / `FETC:VOLT:LOG?` 搭配 `LOG:POINts?`，需確認長時間測試（deque maxlen=1000，但儀器端 log 可能遠超過1000點）時有沒有分批索取、有沒有可能單次超過8192值上限。
 5. **`<tint>` 與輪詢週期**：手冊資料回傳頻率表（1-4秒間隔→每4秒更新一次…）與 handoff.md 提到的「`FETchThread` 輪詢最快4秒」一致，可用此表核對 `_poll_sleep_seconds` 的對照邏輯是否正確覆蓋所有 tint 區間（5-8/9-16/17-32/33-64/65-128/129-250）。
