@@ -324,10 +324,23 @@ WIRE_RES_MAX_OHM = 5.0  # #10 未經真機驗證：手冊（BT2152B-prg.md 第 1
 WIRE_RES_FAILURE_NOTE = "儀器揮發性導線電阻值可能已被本次校準改寫且未存檔，須重新校準成功後才能測試"
 
 
-def _read_instrument_errors(inst):
-    """#10 未經真機驗證：最多讀 10 次 SYST:ERR?，遇 0 停止並回傳非零錯誤原文。"""
+OPER_MEASURING = 1 << 4
+IDLE_GRACE_S = 3  # 前一個操作剛結束時，Measuring 位可能晚一拍歸零
+ERROR_DRAIN_LIMIT = 64  # 介面佇列上限 20 筆，之後還會接著讀出全域佇列
+
+
+class _StartRejected(RuntimeError):
+    """確定本程式沒有啟動任何量測；呼叫端只做本機清理，不得送 ABORt。"""
+
+
+class _IdentityMismatch(RuntimeError):
+    """重連後序號與原機不同；不得對這台儀器送任何會改變狀態的指令。"""
+
+
+def _read_instrument_errors(inst, limit=10):
+    """#10 未經真機驗證：最多讀 limit 次 SYST:ERR?，遇 0 停止並回傳非零錯誤原文。"""
     errors = []
-    for _ in range(10):
+    for _ in range(limit):
         err = inst.query("SYST:ERR?").strip()
         try:
             error_code = int(err.split(',', 1)[0])
@@ -337,6 +350,104 @@ def _read_instrument_errors(inst):
             break
         errors.append(err)
     return errors
+
+
+def _drain_errors(inst, where):
+    """讀空 SYST:ERR? 並寫入日誌保留證據（不用 *CLS）；讀不空則拋例外。"""
+    errors = _read_instrument_errors(inst, limit=ERROR_DRAIN_LIMIT)
+    if errors:
+        log.warning("%s 殘留儀器錯誤：%s", where, "; ".join(errors))
+    if len(errors) >= ERROR_DRAIN_LIMIT:
+        raise RuntimeError(f"{where}：錯誤佇列讀取 {ERROR_DRAIN_LIMIT} 筆仍未清空")
+    return errors
+
+
+def _is_measuring(inst):
+    return bool(int(float(inst.query("STAT:OPER:COND?"))) & OPER_MEASURING)
+
+
+def _wait_not_measuring(inst, timeout_s):
+    deadline = time.monotonic() + timeout_s
+    while _is_measuring(inst):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+def _ensure_idle(inst, where):
+    """任何 INIT／CAL 之前呼叫。回傳先前殘留的錯誤；儀器忙碌則拋 _StartRejected。"""
+    residual = _drain_errors(inst, where)
+    if not _wait_not_measuring(inst, IDLE_GRACE_S):
+        raise _StartRejected(
+            "儀器正在量測，可能是先前遺留或其他程式啟動的測試；本程式不會自動中止它。"
+            "確認可停止後，請長按儀器前面板 Stop 1 秒再重試。")
+    return residual
+
+
+def _idn_serial(idn):
+    return idn.split(",")[2].strip()
+
+
+class VisaLink:
+    """GUI 與擷取執行緒共用同一個物件，重新同步只替換內部 session。"""
+    is_sim = False
+
+    def __init__(self, rm, address):
+        self.rm, self.address = rm, address
+        self.idn = ""
+        self.rebuilt = False
+        self._raw = None
+        self._open()
+
+    @staticmethod
+    def _read_idn(raw):
+        for _ in range(3):
+            idn = raw.query("*IDN?").strip()
+            fields = idn.split(",")
+            if len(fields) == 4 and fields[1].strip().startswith("BT21") and _idn_serial(idn):
+                return idn
+        raise RuntimeError(f"無法辨識 BT21 儀器，最後一次 *IDN? 回應：{idn}")
+
+    def _open(self):
+        raw = self.rm.open_resource(self.address)
+        try:
+            raw.timeout = 10000
+            idn = self._read_idn(raw)
+            if self.idn and _idn_serial(idn) != _idn_serial(self.idn):
+                raise _IdentityMismatch(f"序號不符：原機 {self.idn}，現在 {idn}")
+        except Exception:
+            try:
+                raw.close()
+            except Exception:
+                log.exception("關閉未通過識別的 VISA session 失敗")
+            raise
+        self._raw, self.idn = raw, idn
+
+    def resync(self):
+        """用 *IDN? 確認新 session 同步；Device Clear 會中止量測，禁止使用。"""
+        self.close()
+        self._open()
+        self.rebuilt = True
+        _drain_errors(self, "重新同步後")
+
+    def write(self, cmd):
+        if self._raw is None:
+            raise OSError("儀器連線已關閉")
+        return self._raw.write(cmd)
+
+    def query(self, cmd):
+        if self._raw is None:
+            raise OSError("儀器連線已關閉")
+        return self._raw.query(cmd)
+
+    def close(self):
+        raw, self._raw = self._raw, None
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                log.exception("關閉 VISA session 失敗")
 
 
 def _validate_wire_res(res_data, channels, max_ohm):
@@ -398,6 +509,7 @@ class FetchThread(QThread):
     error_signal = pyqtSignal(str)
     fatal_signal = pyqtSignal(str)
     temp_signal = pyqtSignal(float)
+    recovered_signal = pyqtSignal()
 
     def __init__(self, inst, active_channels, interval, fetch_v, fetch_i, fetch_temp,
                  csv_writer, csv_file, data_lock, time_data, v_data, i_data, temp_data,
@@ -609,7 +721,14 @@ class MockInstrument:
     只涵蓋這支程式實際會送出的固定 SCPI 指令格式，不是通用 SCPI 模擬器。
     """
 
+    is_sim = True
+    address = "模擬"
+    idn = "Keysight Technologies,BT2152B,MOCK000001,A.01.51-60-04-10"
+
     def __init__(self):
+        self.rebuilt = False
+        self.match_delay_s = 0.0
+        self._errors = deque()
         self.timeout = 10000
         self._rng = random.Random()
 
@@ -626,7 +745,9 @@ class MockInstrument:
     # ---------- 對外介面 (與 pyvisa resource 相同) ----------
     def write(self, cmd):
         cmd = cmd.strip()
-        if cmd.startswith("INIT:TEST:OCV"):
+        if cmd.startswith("INIT") and self._test_start is not None:
+            self._errors.append('-213,"INIT ignored"')
+        elif cmd.startswith("INIT:TEST:OCV"):
             self._start_ocv()
         elif cmd.startswith("CAL:WIRE:RES:INS"):
             self._start_wire_cal(cmd)
@@ -634,17 +755,31 @@ class MockInstrument:
             self._start_test(cmd)
         elif cmd.startswith("ABORt"):
             self._test_start = None
+            self._ocv_ready_at = self._wire_ready_at = None
         # CONF:INS:CURR、CAL:WIRE:RES:SAVE 等指令對模擬行為沒有影響，忽略即可
 
     def query(self, cmd):
         cmd = cmd.strip()
+
+        if cmd == "*IDN?":
+            return self.idn
+        if cmd == "SYST:LIC:CAT?":
+            return "032"
+        if cmd == "STAT:OPER:COND?":
+            now = time.time()
+            status = 1 << 13 if self._errors else 0
+            if self._test_start is not None or (self._ocv_ready_at is not None and now < self._ocv_ready_at):
+                status |= OPER_MEASURING
+            if self._wire_ready_at is not None and now < self._wire_ready_at:
+                status |= 1
+            return str(status)
 
         if cmd == "SENS:OCV:AVAI?":
             ready = self._ocv_ready_at is not None and time.time() >= self._ocv_ready_at
             return "1" if ready else "0"
 
         if cmd.startswith("FETC:VOLT:OCV?"):
-            return ",".join(f"{self._ocv_values.get(ch, 0.0):.4f}" for ch in range(1, 33))
+            return ",".join(f"{self._ocv_values.get(ch, 0.0):.4f}" for ch in self._parse_chanlist(cmd))
 
         if cmd == "SENS:WIRE:RES:AVAI?":
             ready = self._wire_ready_at is not None and time.time() >= self._wire_ready_at
@@ -654,7 +789,7 @@ class MockInstrument:
             chans = self._parse_chanlist(cmd)
             return ",".join(f"{self._wire_values.get(ch, 0.1):.4f}" for ch in chans)
 
-        if cmd in ("FETC:VOLT:LOG:POIN?", "FETC:TEMP:LOG:POIN?"):
+        if cmd in ("FETC:VOLT:LOG:POIN?", "FETC:CURR:LOG:POIN?", "FETC:TEMP:LOG:POIN?"):
             return str(self._available_points())
 
         if cmd.startswith("FETC:VOLT:LOG?"):
@@ -667,9 +802,12 @@ class MockInstrument:
             return self._log_values(cmd, kind='t')
 
         if cmd in ("SYST:ERR?", "SYST:ERRor?"):
-            return '+0,"No error"'
+            return self._errors.popleft() if self._errors else '+0,"No error"'
 
-        return "0"
+        raise ValueError(f"未知的模擬查詢：{cmd}")
+
+    def resync(self):
+        self.rebuilt = True
 
     def close(self):
         pass
@@ -690,31 +828,44 @@ class MockInstrument:
         self._wire_values = {ch: round(self._rng.uniform(0.05, 0.25), 4) for ch in chans}
 
     def _start_test(self, cmd):
-        m = re.search(
-            r"INIT:TEST:MATC\s+[\d.]+,\s*[\d.]+,\s*[\d.]+,\s*[\d.]+,\s*([\d.]+),\s*"
-            r"[\d.eE+-]+,\s*[\d.eE+-]+,\s*\(@([\d,]+)\)",
-            cmd
-        )
-        if not m:
+        try:
+            name, args = cmd.split(maxsplit=1)
+            if name != "INIT:TEST:MATC":
+                raise ValueError
+            params = args.split(",", 7)
+            values = [float(x) for x in params[:7]]
+            if len(params) != 8 or not params[7].strip().startswith("(@"):
+                raise ValueError
+            channels = self._parse_chanlist(params[7])
+            if not all(map(math.isfinite, values)) or values[4] <= 0 or not channels:
+                raise ValueError
+        except ValueError:
+            self._errors.append('-102,"Syntax error"')
             return
-        self._test_interval = float(m.group(1))
-        self._test_channels = [int(x) for x in m.group(2).split(',')]
+        self._test_interval = values[4]
+        self._test_channels = channels
         self._test_start = time.time()
 
     def _parse_chanlist(self, cmd):
-        m = re.search(r"\(@([\d,]+)\)", cmd)
-        return [int(x) for x in m.group(1).split(',')] if m else []
+        m = re.search(r"\(@(\d+(?::\d+)?(?:,\s*\d+(?::\d+)?)*)\)$", cmd)
+        if not m:
+            return []
+        channels = []
+        for item in m.group(1).split(","):
+            first, _, last = item.partition(":")
+            channels.extend(range(int(first), int(last or first) + 1))
+        return channels
 
     def _available_points(self):
         if self._test_start is None:
             return 0
-        elapsed_real = time.time() - self._test_start
+        elapsed_real = time.time() - self._test_start - self.match_delay_s
         elapsed_sim = elapsed_real * MOCK_TIME_SPEEDUP
         pts = int(elapsed_sim // self._test_interval)
         return max(0, min(pts, 259200))  # 手冊：每通道最多 259200 筆
 
     def _log_values(self, cmd, kind):
-        m = re.search(r"\?\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*\(@([\d,]+)\))?", cmd)
+        m = re.search(r"\?\s*(\d+)\s*,\s*(\d+)", cmd)
         if not m:
             return ""
         n = int(m.group(1))
@@ -723,7 +874,7 @@ class MockInstrument:
         if kind == 't':
             return ",".join(f"{self._simulate_temp(offset + i):.3f}" for i in range(n))
 
-        chans = [int(x) for x in m.group(3).split(',')] if m.group(3) else self._test_channels
+        chans = self._parse_chanlist(cmd) or self._test_channels
         out = []
         for ch in chans:
             for i in range(n):
@@ -847,7 +998,16 @@ class BT2152App(QMainWindow):
         self.csv_file = None
         self.csv_writer = None
         self._stopping = True  # 停止後維持，直到下一次開始測試。
-        self._connected_addr = None
+        self._closing = False
+        self._worker = None
+        self._test_active = False
+        self._target_dirty = False
+        self._fetch_dead = None
+        self._data_gap = None
+        self._init_time = None
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.timeout.connect(self._on_close_timeout)
         # 背景 VISA 作業（_IoTask）進行中旗標；進行中 inst 由該作業獨占，GUI 一律不得碰。
         self._io_busy = False
         self._io_task = None
@@ -858,6 +1018,8 @@ class BT2152App(QMainWindow):
         self.setup_ui()
 
     def setup_ui(self):
+        from PyQt5.QtWidgets import QAbstractItemView
+
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
@@ -913,7 +1075,6 @@ class BT2152App(QMainWindow):
         grid.addWidget(self.chk_sim_mode, 2, 0, 1, 2)
 
         self.btn_search = QPushButton("搜尋儀器")
-        self.btn_search.setEnabled(self.rm is not None)
         self.btn_search.clicked.connect(self.search_instruments)
         grid.addWidget(self.btn_search, 2, 2)
 
@@ -923,6 +1084,8 @@ class BT2152App(QMainWindow):
         self.duration_input.setToolTip("設定測試自動停止的總時間，格式為 HH:MM:SS(例如 01:30:00 代表 1 小時 30 分)，時間到會自動停止測試；留空代表不限制。")
         grid.addWidget(self.duration_input, 2, 4)
 
+        self.lbl_identity = QLabel()
+        grid.addWidget(self.lbl_identity, 3, 0, 1, 7)
         settings_group.setLayout(grid)
         main_layout.addWidget(settings_group)
         
@@ -944,26 +1107,23 @@ class BT2152App(QMainWindow):
 
         self.btn_cal = QPushButton("2. In Situ 校準 (依OCV結果)")
         self.btn_cal.setStyleSheet(action_btn_style.format(bg="#b8863d", hover="#c99a51", pressed="#9c7133"))
-        self.btn_cal.setEnabled(False)
         self.btn_cal.clicked.connect(self.start_in_situ)
 
         self.btn_start = QPushButton("3. 開始測試")
         self.btn_start.setStyleSheet(action_btn_style.format(bg="#3f9d5c", hover="#4db06e", pressed="#35854e"))
-        self.btn_start.setEnabled(False)
         self.btn_start.clicked.connect(self.start_test)
 
         self.btn_stop = QPushButton("中斷測試")
         self.btn_stop.setStyleSheet(action_btn_style.format(bg="#b23b3b", hover="#c74a4a", pressed="#973131"))
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(lambda checked=False: self.stop_test(manual=True))
+        self.btn_stop.clicked.connect(lambda checked=False: self.stop_test(
+            manual=not self._inst_unconfirmed, allow_rebuild=self._inst_unconfirmed))
         
         btn_layout.addWidget(self.btn_detect)
         btn_layout.addWidget(self.btn_cal)
         btn_layout.addWidget(self.btn_start)
         btn_layout.addWidget(self.btn_stop)
 
-        self.lbl_conn_status = QLabel("● 未連線")
-        self.lbl_conn_status.setStyleSheet("color: #9a9ba5; font-weight: bold; padding-left: 10px;")
+        self.lbl_conn_status = QLabel()
         btn_layout.addWidget(self.lbl_conn_status)
 
         self.progress_bar = QProgressBar()
@@ -1010,6 +1170,7 @@ class BT2152App(QMainWindow):
         table_container_layout.addLayout(display_toggle_layout)
 
         self.table = QTableWidget(32, 6)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setHorizontalHeaderLabels(["CH", "狀態", "OCV(V)", "電阻(Ω)", "顏色", "顯示"])
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
@@ -1196,6 +1357,68 @@ class BT2152App(QMainWindow):
         bottom_layout.setSizes([self._table_expanded_width, 980])
         main_layout.addWidget(bottom_layout)
 
+        self._refresh_controls()
+        self._refresh_status()
+        self.chk_sim_mode.toggled.connect(self._on_target_changed)
+        self.io_addr_input.currentTextChanged.connect(self._on_target_changed)
+
+    def _on_target_changed(self, *_):
+        if self.inst is None:
+            return
+        self._cal_valid = False
+        self._target_dirty = True
+        self._refresh_controls()
+        self._refresh_status()
+
+    def _cal_ok(self):
+        return self._cal_valid and self.inst is not None and not self.inst.rebuilt
+
+    def _refresh_controls(self):
+        idle = not (self._closing or self._io_busy or self._worker is not None
+                    or self._test_active or self._inst_unconfirmed)
+        ready = idle and not self._target_dirty and bool(self.active_channels)
+        self.btn_detect.setEnabled(idle)
+        self.btn_cal.setEnabled(ready)
+        self.btn_start.setEnabled(ready and self._cal_ok())
+        self.btn_stop.setEnabled((self._test_active or self._inst_unconfirmed)
+                                 and not self._io_busy and not self._closing)
+        self.btn_search.setEnabled(idle and self.rm is not None)
+        self.chk_sim_mode.setEnabled(idle)
+        self.io_addr_input.setEnabled(idle)
+
+    def _refresh_status(self):
+        inst = self.inst
+        if inst is None:
+            self.lbl_identity.setText("未連線")
+        else:
+            mode = "模擬" if inst.is_sim else "真機"
+            model = inst.idn.split(",")[1].strip()
+            self.lbl_identity.setText(f"{mode}｜{inst.address}｜{model} SN {_idn_serial(inst.idn)}")
+
+        yellow, red, green = "#d1a04a", "#d16a6a", "#4db06e"
+        if self._closing:
+            color, text = yellow, "關閉中，等待背景作業結束…"
+        elif self._inst_unconfirmed:
+            color, text = red, "儀器狀態未確認"
+        elif self._fetch_dead:
+            color, text = red, self._fetch_dead
+        elif self._data_gap:
+            color, text = yellow, self._data_gap
+        elif self._io_busy:
+            color, text = yellow, "儀器作業中…"
+        elif self._target_dirty:
+            color, text = yellow, "設定已變更，請重新 OCV 偵測"
+        elif inst is None:
+            color, text = "#9a9ba5", "未連線"
+        elif self._test_active and self.test_start_time is None:
+            color, text = yellow, "電芯匹配中（尚無資料點）"
+        elif self._test_active:
+            color, text = green, "測試記錄中"
+        else:
+            color, text = green, "已連線"
+        self.lbl_conn_status.setText(f"● {text}")
+        self.lbl_conn_status.setStyleSheet(f"color: {color}; font-weight: bold; padding-left: 10px;")
+
     def _create_overlay_items(self):
         """建立游標對照線 (hover_line_a/b) 與標記資訊文字方塊 (marker_info_item)，
         並加入圖A/圖B。setup_ui() 初始建立與 update_plot() 的 clear()-重建路徑共用。"""
@@ -1231,6 +1454,8 @@ class BT2152App(QMainWindow):
     def _run_io(self, fn, on_done):
         """fn 在背景執行緒跑；on_done(result, exc) 回到主執行緒呼叫。fn 內不可碰 Qt widget。"""
         self._io_busy = True
+        self._refresh_controls()
+        self._refresh_status()
         self._io_cb = on_done
         self._io_task = _IoTask(fn)
         self._io_task.done.connect(self._on_io_done)  # 綁定方法 → 自動排進主執行緒
@@ -1241,64 +1466,59 @@ class BT2152App(QMainWindow):
         self._io_busy = False
         cb, self._io_cb = self._io_cb, None
         cb(result, exc)
+        self._refresh_controls()
+        self._refresh_status()
+        self._continue_close()
 
-    def _connect_blocking(self, want_sim, address, may_rebuild):
-        """背景執行緒：必要時重建連線。回傳是否新建了連線。"""
+    def _on_worker_done(self):
+        self._worker.wait(2000)
+        self._worker = None
+        self._refresh_controls()
+        self._refresh_status()
+        self._continue_close()
+
+    def _continue_close(self):
+        if not self._closing:
+            return
+
+    def _on_close_timeout(self):
+        if not self._closing:
+            return
+
+    def _connect_blocking(self, want_sim, address):
+        """背景執行緒：每輪 OCV 都關閉舊連線並建立新的 session。"""
+        self._cal_valid = False
+        if self.inst is not None:
+            self.inst.close()
+            self.inst = None
         if not want_sim and self.rm is None:
             raise RuntimeError("VISA 資源管理員無法初始化，請確認 VISA 後端；仍可使用模擬模式。")
-        # 連線型別或真機位址改變時重建連線（測試進行中不動，見 may_rebuild）。
-        if (self.inst is not None and may_rebuild
-                and (want_sim != isinstance(self.inst, MockInstrument)
-                     or (not want_sim and address != self._connected_addr))):
-            self._cal_valid = False  # #10 未經真機驗證：重建前先撤銷校準有效性。
-            try:
-                self.inst.close()
-            except Exception:
-                pass
-            self.inst = None
-            self._connected_addr = None
-        if self.inst is not None:
-            return False
-        self._cal_valid = False  # #10 未經真機驗證：新 session 不沿用舊校準。
-        if want_sim:
-            self.inst = MockInstrument()
-        else:
-            self.inst = self.rm.open_resource(address)
-            self.inst.timeout = 10000
-            self._connected_addr = address
+        self.inst = MockInstrument() if want_sim else VisaLink(self.rm, address)
         return True
 
     def _on_connected(self, created, exc, min_v):
-        self.btn_detect.setEnabled(not self._inst_unconfirmed)
+        self.active_channels = []
         if exc is not None:
-            self.lbl_conn_status.setText("● 未連線")
-            self.lbl_conn_status.setStyleSheet("color: #d16a6a; font-weight: bold; padding-left: 10px;")
-            if self.inst is None:
-                # 舊連線已在重建時關閉：舊的 OCV／校準結果不再有效，不可放行後續操作。
-                self.active_channels = []
-                self.btn_cal.setEnabled(False)
-                self.btn_start.setEnabled(False)
-                for row in range(32):
-                    self.table.setItem(row, 1, QTableWidgetItem("X"))
+            for row in range(32):
+                self.table.setItem(row, 1, QTableWidgetItem("X"))
             QMessageBox.critical(self, "連線錯誤", str(exc))
             return
         if created:
             self._inst_unconfirmed = False
-            self.btn_detect.setEnabled(True)
-        suffix = "（模擬模式）" if isinstance(self.inst, MockInstrument) else ""
-        self.lbl_conn_status.setText(f"● 已連線{suffix}")
-        self.lbl_conn_status.setStyleSheet("color: #4db06e; font-weight: bold; padding-left: 10px;")
+            self._target_dirty = False
         self._launch_ocv(min_v)
 
     def search_instruments(self):
-        self.btn_search.setEnabled(False)
         self.btn_search.setText("搜尋中...")
-        self.search_thread = ResourceSearchThread(self.rm)
-        self.search_thread.finished_signal.connect(self.on_search_finished)
-        self.search_thread.start()
+        t = ResourceSearchThread(self.rm)
+        self._worker = t
+        t.finished_signal.connect(self.on_search_finished)
+        t.finished.connect(self._on_worker_done)
+        self._refresh_controls()
+        self._refresh_status()
+        t.start()
 
     def on_search_finished(self, success, msg, resources):
-        self.btn_search.setEnabled(True)
         self.btn_search.setText("搜尋儀器")
 
         if success:
@@ -1388,7 +1608,7 @@ class BT2152App(QMainWindow):
         self.progress_bar.setValue(percent)
         if elapsed >= self.test_duration:
             self.progress_timer.stop()
-            self.stop_test(on_done=lambda ok: ok and QMessageBox.information(
+            self.stop_test(on_done=lambda stopped, data_ok: stopped and QMessageBox.information(
                 self, "測試完成", "已達設定的總紀錄時間，測試自動停止。"))
 
     def on_temp_update(self, value):
@@ -1579,7 +1799,9 @@ class BT2152App(QMainWindow):
 
     # --- 1. OCV 偵測 ---
     def start_ocv(self):
-        if self._io_busy: return
+        if (self._closing or self._io_busy or self._worker is not None
+                or self._test_active or self._inst_unconfirmed):
+            return
         try:
             min_v = float(self.min_ocv_input.text())
             if not (2.8 <= min_v <= 4.3): raise ValueError
@@ -1587,32 +1809,26 @@ class BT2152App(QMainWindow):
             QMessageBox.warning(self, "警告", "OCV 最低電壓必須介於 2.8V 至 4.3V 之間")
             return
         self._cal_valid = False  # #10 未經真機驗證：重新偵測須重新校準。
-        self.btn_start.setEnabled(False)
         want_sim = self.chk_sim_mode.isChecked()
         address = self.io_addr_input.currentText()
-        may_rebuild = not self.btn_stop.isEnabled()  # 測試進行中不抽掉 FetchThread 的 session
-        self.btn_detect.setEnabled(False)
-        self.lbl_conn_status.setText("● 連線中…")
-        self.lbl_conn_status.setStyleSheet("color: #d1a04a; font-weight: bold; padding-left: 10px;")
-        self._run_io(lambda: self._connect_blocking(want_sim, address, may_rebuild),
+        self._run_io(lambda: self._connect_blocking(want_sim, address),
                      lambda created, exc: self._on_connected(created, exc, min_v))
 
     def _launch_ocv(self, min_v):
-        self.btn_detect.setEnabled(False)
-        self.btn_cal.setEnabled(False)
-        self.btn_start.setEnabled(False)
-        
         for row in range(32):
             self.table.setItem(row, 1, QTableWidgetItem("X"))
             self.table.setItem(row, 2, QTableWidgetItem("測量中.."))
             self.table.setItem(row, 3, QTableWidgetItem("NA"))
             
-        self.ocv_thread = OcvThread(self.inst, min_v)
-        self.ocv_thread.finished_signal.connect(self.on_ocv_finished)
-        self.ocv_thread.start()
+        t = OcvThread(self.inst, min_v)
+        self._worker = t
+        t.finished_signal.connect(self.on_ocv_finished)
+        t.finished.connect(self._on_worker_done)
+        self._refresh_controls()
+        self._refresh_status()
+        t.start()
 
     def on_ocv_finished(self, success, msg, active_chs, valid_ocvs):
-        self.btn_detect.setEnabled(not self._inst_unconfirmed)
         if success:
             self.active_channels = active_chs
             for row in range(32):
@@ -1632,7 +1848,6 @@ class BT2152App(QMainWindow):
                     self.table.setItem(row, 1, QTableWidgetItem("X"))
             
             if active_chs:
-                self.btn_cal.setEnabled(not self._inst_unconfirmed)
                 QMessageBox.information(self, "完成", msg + f"\n已自動勾選 {len(active_chs)} 個通道。")
             else:
                 QMessageBox.warning(self, "警告", msg)
@@ -1643,21 +1858,19 @@ class BT2152App(QMainWindow):
     def start_in_situ(self):
         if self._io_busy: return
         self._cal_valid = False  # #10 未經真機驗證：本輪成功前禁止測試。
-        self.btn_detect.setEnabled(False)
-        self.btn_cal.setEnabled(False)
-        self.btn_start.setEnabled(False)
-        
         for ch in self.active_channels:
             self.table.setItem(ch-1, 3, QTableWidgetItem("校準中.."))
             
-        self.insitu_thread = InSituThread(self.inst, self.active_channels, self.cal_level_combo.currentText())
-        self.insitu_thread.finished_signal.connect(self.on_insitu_finished)
-        self.insitu_thread.start()
+        t = InSituThread(self.inst, self.active_channels, self.cal_level_combo.currentText())
+        self._worker = t
+        t.finished_signal.connect(self.on_insitu_finished)
+        t.finished.connect(self._on_worker_done)
+        self._refresh_controls()
+        self._refresh_status()
+        t.start()
 
     def on_insitu_finished(self, success, msg, res_data):
         self._cal_valid = success  # #10 未經真機驗證：存檔警告仍保留有效工作值。
-        self.btn_detect.setEnabled(not self._inst_unconfirmed)
-        self.btn_cal.setEnabled(not self._inst_unconfirmed)
         if success:
             for res_idx, ch in enumerate(self.active_channels):
                 # 儀器回傳筆數可能少於 active_channels（授權通道數不足或回應被截斷）
@@ -1675,8 +1888,6 @@ class BT2152App(QMainWindow):
                 QMessageBox.warning(self, "存檔失敗", msg)
             else:
                 QMessageBox.information(self, "完成", msg)
-            # #10 未經真機驗證：啟用條件與停止回呼、start_test 守門一致。
-            self.btn_start.setEnabled(bool(self.active_channels) and self._cal_valid and not self._inst_unconfirmed)
         else:
             for ch in self.active_channels:
                 self.table.setItem(ch-1, 3, QTableWidgetItem("Error"))
@@ -1686,11 +1897,11 @@ class BT2152App(QMainWindow):
     def start_test(self):
         if self._io_busy: return
         # #10 未經真機驗證：CSV 覆寫詢問前先檢查，避免程式呼叫繞過按鈕。
-        if not (self.active_channels and self._cal_valid and not self._inst_unconfirmed):
+        if not (self.active_channels and self._cal_ok() and not self._inst_unconfirmed):
             QMessageBox.warning(self, "警告", "請先完成 OCV 偵測並重新校準成功，確認儀器狀態後才能測試。")
             return
-        if hasattr(self, 'insitu_thread') and self.insitu_thread.isRunning():
-            QMessageBox.warning(self, "警告", "校準仍在執行中，請等校準結束後再開始測試。")
+        if self._worker is not None:
+            QMessageBox.warning(self, "警告", "背景作業仍在執行中，請等作業結束後再開始測試。")
             return
         filepath = self.filepath_input.text()
         if not filepath:
@@ -1752,10 +1963,8 @@ class BT2152App(QMainWindow):
                 "若儀器點數不足未自動停止，請手動中斷。")
 
         self._stopping = False
-        self.btn_detect.setEnabled(False)
-        self.btn_cal.setEnabled(False)
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._fetch_dead = None
+        self._data_gap = None
 
         with self.data_lock:
             self.time_data.clear()
@@ -1825,7 +2034,7 @@ class BT2152App(QMainWindow):
             if not err.lstrip('+').startswith("0"):
                 raise RuntimeError(f"儀器拒絕測試指令：{err}")
 
-        self.btn_stop.setEnabled(False)  # INIT 送出期間不可中斷；成功後才開放
+        self._test_active = True
         self._run_io(job, lambda r, e: self._on_test_started(
             e, interval, filepath, fetch_temp, expected_total_points))
 
@@ -1834,7 +2043,6 @@ class BT2152App(QMainWindow):
             QMessageBox.critical(self, "啟動失敗", str(exc))
             self.stop_test()
             return
-        self.btn_stop.setEnabled(True)
         self.fetch_thread = FetchThread(
             self.inst, self.active_channels, interval,
             self.fetched_v, self.fetched_i, fetch_temp,
@@ -1970,18 +2178,18 @@ class BT2152App(QMainWindow):
 
     def on_fetch_error(self, msg):
         log.warning("擷取錯誤: %s", msg)
-        self.lbl_conn_status.setText(f"● {msg}")
-        self.lbl_conn_status.setStyleSheet("color: #d1a04a; font-weight: bold; padding-left: 10px;")
+        self._data_gap = msg
+        self._refresh_status()
 
     def on_fetch_completed(self):
         # #11 未經真機驗證：沿用總紀錄時間到期的正常停止路徑，成功後才提示。
-        if self._stopping or not self.btn_stop.isEnabled():
+        if self._stopping or not self._test_active:
             return
-        self.stop_test(on_done=lambda ok: ok and QMessageBox.information(
+        self.stop_test(on_done=lambda stopped, data_ok: stopped and QMessageBox.information(
             self, "測試完成", "儀器已達記錄上限，自動停止"))
 
     def on_fetch_fatal(self, msg):
-        if self._stopping or not self.btn_stop.isEnabled():
+        if self._stopping or not self._test_active:
             return
         self.fetch_thread._fatal_notified = True
         log.error("擷取中斷(fatal): %s", msg)
@@ -1990,18 +2198,16 @@ class BT2152App(QMainWindow):
         # 儀器仍在內部記錄，停用自動停止，保留手動中斷按鈕。
         self.progress_timer.stop()
         self.test_start_time = None
-        self.lbl_conn_status.setText("● 擷取中斷")
-        self.lbl_conn_status.setStyleSheet("color: #d16a6a; font-weight: bold; padding-left: 10px;")
+        self._fetch_dead = "擷取中斷"
+        self._refresh_status()
         QMessageBox.warning(self, "擷取中斷", msg + "\n儀器仍在內部記錄；如需停止，請按「中斷測試」或手動處理儀器。")
 
-    def stop_test(self, manual=False, on_done=None):
-        """非同步停止；完成後呼叫 on_done(ok)。ok=False 代表 ABORt 失敗、儀器狀態未確認。"""
+    def stop_test(self, manual=False, on_done=None, allow_rebuild=False):
+        """非同步停止；on_done(stopped, data_ok) 分別回報停止結果與資料完整性。"""
         if self._io_busy: return
         log.info("停止測試 manual=%s unconfirmed=%s", manual, self._inst_unconfirmed)
-        retry_unconfirmed = manual and self._inst_unconfirmed
         self._stopping = True
         self.progress_timer.stop()
-        self.btn_stop.setEnabled(False)  # 停止作業進行中不重入；結果出來後 _on_stopped 再決定
         ft = getattr(self, 'fetch_thread', None)
         if ft is not None:
             ft.stop()
@@ -2038,65 +2244,41 @@ class BT2152App(QMainWindow):
             if ft is not None and ft._csv_error and not ft._fatal_notified and not csv_reported:
                 notes.append(("CSV 寫入失敗", "停止前最後一批資料寫入 CSV 失敗，檔案可能不完整。"))
             if self.inst is not None:
-                self._abort_inst(retry_unconfirmed)
+                errors = self._abort_inst(allow_rebuild)
+                if errors:
+                    log.warning("ABORt 後儀器錯誤：%s", "; ".join(errors))
 
-        self._run_io(job, lambda r, e: self._on_stopped(e, notes, retry_unconfirmed, on_done))
+        self._run_io(job, lambda r, e: self._on_stopped(e, notes, on_done))
 
-    def _abort_inst(self, retry_unconfirmed):
-        """背景執行緒：送 ABORt；失敗則丟例外。"""
+    def _abort_inst(self, allow_rebuild):
+        """背景執行緒：送 ABORt 並回傳儀器錯誤。"""
         try:
             self.inst.write("ABORt")
         except Exception:
-            if not retry_unconfirmed:
+            if not allow_rebuild:
                 raise
             # 僅未確認狀態的手動重試可重建；此時擷取執行緒已停止。
-            # 沿用原 session 的模式／記錄位址，不採用 UI 中途變更的設定。
-            self._cal_valid = False  # #10 未經真機驗證：含重開 session 失敗也撤銷校準。
-            want_sim = isinstance(self.inst, MockInstrument)
-            try:
-                self.inst.close()
-            except Exception:
-                pass
-            try:
-                if want_sim:
-                    self.inst = MockInstrument()
-                else:
-                    if self.rm is None or not self._connected_addr:
-                        raise RuntimeError("缺少 VISA 資源管理員或原連線位址。")
-                    self.inst = self.rm.open_resource(self._connected_addr)
-                    self.inst.timeout = 10000
-                self.inst.write("ABORt")
-            except Exception as e:
-                raise RuntimeError(f"重新連線或再次中斷失敗：{e}") from e
+            self._cal_valid = False
+            self.inst.resync()
+            self.inst.write("ABORt")
+        return _read_instrument_errors(self.inst)
 
-    def _on_stopped(self, exc, notes, retry_unconfirmed, on_done):
+    def _on_stopped(self, exc, notes, on_done):
         for title, text in notes:
             QMessageBox.warning(self, title, text)
         if exc is not None:
             log.error("ABORt 失敗，儀器狀態未確認", exc_info=exc)
             self._inst_unconfirmed = True
             self._close_csv_file()
-            self.btn_detect.setEnabled(False)
-            self.btn_cal.setEnabled(False)
-            self.btn_start.setEnabled(False)
-            self.btn_stop.setEnabled(True)
-            self.lbl_conn_status.setText("● 儀器狀態未確認")
-            self.lbl_conn_status.setStyleSheet("color: #d16a6a; font-weight: bold; padding-left: 10px;")
             QMessageBox.warning(self, "中斷失敗", f"ABORt 傳送失敗，儀器狀態未確認；擷取已停止、CSV 已關閉。請重按「中斷測試」重試或手動處理儀器：\n{exc}")
-            if on_done: on_done(False)
+            if on_done: on_done(False, not notes)
             return
         self._inst_unconfirmed = False
-        if retry_unconfirmed:
-            suffix = "（模擬模式）" if isinstance(self.inst, MockInstrument) else ""
-            self.lbl_conn_status.setText(f"● 已連線{suffix}")
-            self.lbl_conn_status.setStyleSheet("color: #4db06e; font-weight: bold; padding-left: 10px;")
+        self._test_active = False
+        self._fetch_dead = None
+        self._data_gap = None
         self._close_csv_file()
-        self.btn_detect.setEnabled(True)
-        if self.active_channels: self.btn_cal.setEnabled(True)
-        # #10 未經真機驗證：中斷成功不得放行失敗或舊 session 的校準。
-        self.btn_start.setEnabled(bool(self.active_channels) and self._cal_valid and not self._inst_unconfirmed)
-        self.btn_stop.setEnabled(False)
-        if on_done: on_done(True)
+        if on_done: on_done(True, not notes)
 
     def closeEvent(self, event):
         if self._force_close:
@@ -2106,7 +2288,7 @@ class BT2152App(QMainWindow):
             QMessageBox.warning(self, "無法關閉", "儀器作業進行中，請稍候再關閉。")
             event.ignore()
             return
-        if self.btn_stop.isEnabled():
+        if self._test_active:
             if QMessageBox.question(
                     self, "確認關閉", "測試仍在進行中，是否中斷測試並關閉？",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -2115,14 +2297,10 @@ class BT2152App(QMainWindow):
         # 背景執行緒都要收乾淨，否則關窗時會出現 QThread: Destroyed while thread is still running
         # 先等其他工作自然結束；不可取消 OCV／校準，否則關窗失敗後不會收到完成 signal。
         # fetch_thread 由下方 stop_test 在背景 stop()+wait()，完成後 _on_close_stopped 才設 _force_close。
-        for name in ('ocv_thread', 'insitu_thread', 'search_thread'):
-            thread = getattr(self, name, None)
-            if thread is None or not thread.isRunning():
-                continue
-            if not thread.wait(5000):
-                QMessageBox.warning(self, "無法關閉", f"{name} 尚未結束，已保留 CSV 與儀器連線；原工作未取消，請等工作完成後重試關閉。")
-                event.ignore()
-                return
+        if self._worker is not None and self._worker.isRunning() and not self._worker.wait(5000):
+            QMessageBox.warning(self, "無法關閉", "背景作業尚未結束，已保留 CSV 與儀器連線；原工作未取消，請等工作完成後重試關閉。")
+            event.ignore()
+            return
         # 上面的確認對話框跑過巢狀事件迴圈，期間可能已有停止作業（如自動停止）啟動。
         event.ignore()
         if self._io_busy:
@@ -2131,18 +2309,15 @@ class BT2152App(QMainWindow):
         # 停止（補抓＋ABORt）在背景跑，完成後由 _on_close_stopped 決定是否真的關窗。
         self.stop_test(on_done=self._on_close_stopped)
 
-    def _on_close_stopped(self, ok):
+    def _on_close_stopped(self, ok, data_ok):
         if not ok:
             if QMessageBox.question(
                     self, "確認強制關閉", "儀器狀態未確認，仍要強制關閉？",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
             self._close_csv_file(warn=False)
-        # 非同步停止期間使用者仍可能啟動搜尋／OCV／校準；必須在關閉 VISA session 與 _force_close 之前等它們結束。
-        for name in ('ocv_thread', 'insitu_thread', 'search_thread'):
-            thread = getattr(self, name, None)
-            if thread is not None and thread.isRunning():
-                thread.wait()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait()
         if self.inst is not None:
             try:
                 self.inst.close()
@@ -2152,9 +2327,173 @@ class BT2152App(QMainWindow):
         self._force_close = True
         self.close()
 
+def _mock_gui(**kw):
+    """明確設定狀態，避免 Mock 自動產生的 truthy 欄位讓守門測試假通過。"""
+    from unittest.mock import Mock
+
+    gui = Mock()
+    gui._closing = gui._test_active = gui._target_dirty = False
+    gui._worker = gui._fetch_dead = gui._data_gap = gui._init_time = None
+    gui._close_timer = QTimer()
+    gui._close_timer.setSingleShot(True)
+    gui._close_timer.timeout.connect(gui._on_close_timeout)
+    gui._cal_valid = gui._inst_unconfirmed = gui._io_busy = gui._force_close = False
+    gui._stopping = True
+    gui.test_start_time = gui.inst = gui.fetch_thread = gui.csv_file = None
+    gui.active_channels = []
+    gui._cal_ok.side_effect = lambda: BT2152App._cal_ok(gui)
+    for key, value in kw.items():
+        setattr(gui, key, value)
+    return gui
+
+
+def _selftest_contract():
+    from itertools import product
+    from unittest import TestCase
+    from unittest.mock import Mock, call, patch
+
+    check = TestCase()
+    idn = "Keysight Technologies,BT2152B, ABC123 ,A.01"
+    no_error = '+0,"No error"'
+    error = '-200,"Execution error"'
+    rm = Mock()
+    first, second, wrong, invalid, timeout = sessions = [Mock() for _ in range(5)]
+    rm.open_resource.side_effect = sessions
+    first.query.side_effect = ["1,2,3", idn]
+    second.query.side_effect = [idn.replace(" ABC123 ", "ABC123"), no_error, "gui", "fetch"]
+    wrong.query.return_value = idn.replace("ABC123", "OTHER")
+    invalid.query.side_effect = ["0", "K,OTHER,123,F", "K,BT2152B, ,F"]
+    timeout.query.side_effect = TimeoutError()
+    link = VisaLink(rm, "test-address")
+    assert not link.is_sim and not link.rebuilt and link.address == "test-address"
+    assert first.timeout == 10000 and _idn_serial(link.idn) == "ABC123"
+    assert first.query.call_args_list == [call("*IDN?")] * 2
+    gui, fetch = Mock(inst=link), Mock(inst=link)
+    fetch.inst.resync()
+    first.close.assert_called_once_with()
+    assert gui.inst.rebuilt and second.timeout == 10000
+    assert gui.inst.query("A?") == "gui" and fetch.inst.query("B?") == "fetch"
+    assert second.query.call_args_list == [call("*IDN?"), call("SYST:ERR?"), call("A?"), call("B?")]
+    with patch.object(log, "exception") as logged:
+        second.close.side_effect = OSError("close")
+        with check.assertRaises(_IdentityMismatch):
+            link.resync()
+        logged.assert_called_once()
+    wrong.query.assert_called_once_with("*IDN?")
+    link.close()
+    with check.assertRaisesRegex(OSError, "儀器連線已關閉"):
+        link.write("ABORt")
+    with check.assertRaisesRegex(OSError, "儀器連線已關閉"):
+        link.query("*IDN?")
+    with check.assertRaises(RuntimeError):
+        link.resync()
+    assert invalid.query.call_count == 3
+    with check.assertRaises(TimeoutError):
+        link.resync()
+    timeout.query.assert_called_once_with("*IDN?")
+    for raw in sessions:
+        raw.close.assert_called_once_with()
+        raw.write.assert_not_called()
+        raw.clear.assert_not_called()
+
+    inst = Mock()
+    inst.query.side_effect = [no_error] + [error] * 25 + [no_error]
+    with patch.object(log, "warning") as warning:
+        assert _drain_errors(inst, "空") == []
+        warning.assert_not_called()
+        assert _drain_errors(inst, "殘留") == [error] * 25
+        warning.assert_called_once()
+        inst.query.side_effect = None
+        inst.query.return_value = error
+        inst.query.reset_mock()
+        with check.assertRaisesRegex(RuntimeError, "仍未清空"):
+            _drain_errors(inst, "持續錯誤")
+        assert inst.query.call_count == ERROR_DRAIN_LIMIT
+
+    # 用虛擬時鐘驗證寬限期，不需真的等待儀器。
+    for stays_busy in (False, True):
+        now = 0.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def query(cmd):
+            if cmd == "SYST:ERR?":
+                return no_error
+            assert cmd == "STAT:OPER:COND?"
+            return "+1.60E1" if stays_busy or now < 0.75 else "0"
+
+        inst.query.side_effect = query
+        with patch.object(time, "monotonic", lambda: now), patch.object(time, "sleep", advance):
+            if stays_busy:
+                with check.assertRaises(_StartRejected):
+                    _ensure_idle(inst, "忙碌")
+                assert now == IDLE_GRACE_S
+            else:
+                assert _ensure_idle(inst, "轉閒置") == [] and now == 0.75
+    inst.write.assert_not_called()
+
+    sim = MockInstrument()
+    assert sim.is_sim and sim.address == "模擬" and not sim.rebuilt
+    assert sim.query("*IDN?") == sim.idn == "Keysight Technologies,BT2152B,MOCK000001,A.01.51-60-04-10"
+    assert sim.query("SYST:LIC:CAT?") == "032"
+    with check.assertRaises(ValueError):
+        sim.query("STAT:OPER:CONDiton?")
+    with patch.object(time, "time", return_value=10.0) as clock:
+        sim.write("INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:8,10)")
+        assert _is_measuring(sim)
+        clock.return_value += 2
+        assert not _is_measuring(sim)
+        assert sim._parse_chanlist("(@1:8,10)") == list(range(1, 9)) + [10]
+        assert len(sim.query("FETC:VOLT:OCV? (@1:8,10)").split(",")) == 9
+        sim.write("CAL:WIRE:RES:INS (@1:8,10)")
+        assert sim.query("STAT:OPER:COND?") == "1"
+        clock.return_value += 2
+        assert sim.query("STAT:OPER:COND?") == "0"
+        sim.match_delay_s = 2.0
+        sim.write("INIT:TEST:MATC invalid")
+        sim.write("INIT:TEST:MATC 60, 4.3, 2.5, 1.0, 5, 1e-4, 0.01, (@1:8,10)")
+        sim.write("INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:32)")
+        assert int(sim.query("STAT:OPER:COND?")) == OPER_MEASURING | (1 << 13)
+        assert _read_instrument_errors(sim) == ['-102,"Syntax error"', '-213,"INIT ignored"']
+        assert int(sim.query("STAT:OPER:COND?")) == OPER_MEASURING
+        clock.return_value += 1
+        assert sim.query("FETC:CURR:LOG:POIN?") == "0"
+        clock.return_value += 2
+        assert sim.query("FETC:CURR:LOG:POIN?") == sim.query("FETC:VOLT:LOG:POIN?") != "0"
+        sim.write("ABORt")
+        assert not _is_measuring(sim)
+    sim.resync()
+    assert sim.rebuilt
+
+    gui = _mock_gui(inst=sim, active_channels=[1])
+    controls = (gui.btn_detect, gui.btn_cal, gui.btn_start, gui.btn_stop,
+                gui.btn_search, gui.chk_sim_mode, gui.io_addr_input)
+    for flags in product((False, True), repeat=8):
+        closing, busy, worker, active, uncertain, dirty, valid, rebuilt = flags
+        gui._closing, gui._io_busy = closing, busy
+        gui._worker = object() if worker else None
+        gui._test_active, gui._inst_unconfirmed = active, uncertain
+        gui._target_dirty, gui._cal_valid, sim.rebuilt = dirty, valid, rebuilt
+        BT2152App._refresh_controls(gui)
+        idle = not any(flags[:5])
+        ready = idle and not dirty
+        stop = (active or uncertain) and not (busy or closing)
+        expected = (idle, ready, ready and valid and not rebuilt, stop, idle, idle, idle)
+        for widget, enabled in zip(controls, expected):
+            widget.setEnabled.assert_called_once_with(enabled)
+            widget.setEnabled.reset_mock()
+    gui = _mock_gui(rm=None, _cal_valid=True)
+    assert not gui._cal_ok()
+    BT2152App._refresh_controls(gui)
+    for widget in (gui.btn_cal, gui.btn_start, gui.btn_search):
+        widget.setEnabled.assert_called_once_with(False)
+    print("_selftest_contract 全部通過")
+
+
 def _selftest_wire_res():
-    """#10 未經真機驗證：假儀器確認驗值、error queue、存檔與 GUI 守門。"""
-    from unittest.mock import Mock, patch
+    """#10 未經真機驗證：假儀器確認驗值、error queue 與存檔。"""
 
     channels = [2, 7]
 
@@ -2195,7 +2534,7 @@ def _selftest_wire_res():
 
     for response, expected, expected_values, detail in cases:
         inst = _StubInst(response)
-        thread = InSituThread(inst, channels, "0.1")
+        thread = InSituThread(inst, channels, "MED")
         results = []
         thread.finished_signal.connect(lambda *args: results.append(args))
         thread.run()
@@ -2222,17 +2561,6 @@ def _selftest_wire_res():
             if detail == "9.91E37":
                 assert "無效值 sentinel" in msg and "必須為有限值" not in msg, msg
             assert not inst.error_reads, inst.error_reads
-            gui = Mock()
-            gui._cal_valid = True  # 失敗回呼也須撤銷先前有效狀態。
-            gui._inst_unconfirmed = False
-            gui.active_channels = channels
-            with patch.object(QMessageBox, "warning"):
-                BT2152App.on_insitu_finished(gui, success, msg, values)
-            assert gui._cal_valid is False
-            gui.btn_start.setEnabled.assert_not_called()
-            # 未經真機驗證：校準失敗後，中斷成功仍不得啟用測試。
-            BT2152App._on_stopped(gui, None, [], False, None)
-            gui.btn_start.setEnabled.assert_called_once_with(False)
 
     # 未經真機驗證：數值合法但本輪有錯不 SAVE；SAVE 後有錯仍成功並警告。
     error = '-222,"Data out of range"'
@@ -2244,7 +2572,7 @@ def _selftest_wire_res():
             (['0,"No error"', "garbage"], False, 1, "無法判讀 SYST:ERR?"),
             (['0,"No error"', OSError("通訊失敗")], False, 1, "通訊失敗")):
         inst = _StubInst("0.05,0.1", errors)
-        thread = InSituThread(inst, channels, "0.1")
+        thread = InSituThread(inst, channels, "MED")
         results = []
         thread.finished_signal.connect(lambda *args: results.append(args))
         thread.run()
@@ -2258,42 +2586,31 @@ def _selftest_wire_res():
             assert error in msg, msg
         if error2 in errors:
             assert error2 in msg, msg
-        gui = Mock()
-        gui.active_channels = channels
-        gui._inst_unconfirmed = False
-        with patch.object(QMessageBox, "information") as information, patch.object(QMessageBox, "warning") as warning:
-            BT2152App.on_insitu_finished(gui, success, msg, values)
-        if expected:
-            warning.assert_called_once_with(gui, "存檔失敗", msg)
-            information.assert_not_called()
-        assert gui._cal_valid is expected
-        BT2152App._on_stopped(gui, None, [], False, None)
-        gui.btn_start.setEnabled.assert_called_with(expected)
 
-    # 未經真機驗證：錯誤讀取有上限；完整檢查兩處按鈕與 start_test 的相同守門條件。
+    # 未經真機驗證：錯誤讀取有上限。
     inst = _StubInst("0.05,0.1", [error] * 11)
     assert _read_instrument_errors(inst) == [error] * 10
     assert len(inst.error_reads) == 10
+    print("_selftest_wire_res 全部通過")
+
+
+def _selftest_start_stop():
+    from unittest.mock import Mock, patch
+
+    channels = [2, 7]
     for active in ([], channels):
         for cal_valid in (False, True):
             for unconfirmed in (False, True):
-                gui = Mock()
-                gui.active_channels = active
-                gui._cal_valid = cal_valid
-                gui._inst_unconfirmed = unconfirmed
-                allowed = bool(active) and cal_valid and not unconfirmed
-                BT2152App._on_stopped(gui, None, [], False, None)
-                # 停止成功會解除 unconfirmed，但仍須通道與有效校準。
+                gui = _mock_gui(inst=MockInstrument(), active_channels=active, _cal_valid=cal_valid,
+                                _inst_unconfirmed=unconfirmed, _test_active=True)
+                done = Mock()
+                BT2152App._on_stopped(gui, None, [], done)
+                done.assert_called_once_with(True, True)
+                assert not gui._test_active and not gui._inst_unconfirmed
+                BT2152App._refresh_controls(gui)
                 gui.btn_start.setEnabled.assert_called_once_with(bool(active) and cal_valid)
                 gui._inst_unconfirmed = unconfirmed
-                with patch.object(QMessageBox, "information"):
-                    BT2152App.on_insitu_finished(gui, True, "完成", [0.05, 0.1])
-                gui.btn_start.setEnabled.assert_called_with(bool(active) and not unconfirmed)
-                gui._cal_valid = cal_valid
-                gui._io_busy = False
-                gui.insitu_thread.isRunning.return_value = False
-                gui.filepath_input.text.return_value = ""
-                if not allowed:
+                if not (active and cal_valid and not unconfirmed):
                     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "question") as question:
                         BT2152App.start_test(gui)
                     warning.assert_called_once()
@@ -2301,11 +2618,69 @@ def _selftest_wire_res():
                     question.assert_not_called()
                     gui.filepath_input.text.assert_not_called()
 
+    gui = _mock_gui(inst=MockInstrument(), _test_active=True)
+    done = Mock()
+    with patch.object(QMessageBox, "warning"):
+        BT2152App._on_stopped(gui, None, [("警告", "資料不完整")], done)
+    done.assert_called_once_with(True, False)
+
+    # ABORt 重開 session 成功與失敗都撤銷舊校準。
+    for fail in (False, True):
+        inst = Mock()
+        inst.write.side_effect = [OSError("中斷失敗"), None]
+        inst.query.side_effect = ['-200,"Execution error"', '+0,"No error"']
+        inst.resync.side_effect = OSError("連線失敗") if fail else None
+        gui = _mock_gui(inst=inst, _cal_valid=True)
+        try:
+            errors = BT2152App._abort_inst(gui, True)
+        except OSError:
+            assert fail
+        else:
+            assert not fail and errors == ['-200,"Execution error"']
+        inst.resync.assert_called_once_with()
+        assert gui._cal_valid is False
+
+    # #11：停止中或測試未啟動時忽略完成訊號；正常停止成功才提示。
+    for stopping, active in ((True, True), (True, False), (False, False), (False, True)):
+        gui = _mock_gui(_stopping=stopping, _test_active=active)
+        with patch.object(QMessageBox, "information") as information:
+            BT2152App.on_fetch_completed(gui)
+            if stopping or not active:
+                gui.stop_test.assert_not_called()
+            else:
+                gui.stop_test.assert_called_once()
+                on_done = gui.stop_test.call_args.kwargs["on_done"]
+                on_done(False, True)
+                information.assert_not_called()
+                on_done(True, True)
+                information.assert_called_once_with(
+                    gui, "測試完成", "儀器已達記錄上限，自動停止")
+            if stopping or not active:
+                information.assert_not_called()
+    print("_selftest_start_stop 全部通過")
+
+
+def _selftest_lifecycle():
+    from unittest.mock import Mock, patch
+
+    for channels in ([], [2, 7]):
+        for unconfirmed in (False, True):
+            for success, msg in ((False, "校準失敗"), (True, "完成"),
+                                 (True, "校準完成，但存檔到記憶體 1 失敗：失敗")):
+                gui = _mock_gui(inst=MockInstrument(), active_channels=channels,
+                                _cal_valid=True, _inst_unconfirmed=unconfirmed)
+                with patch.object(QMessageBox, "information") as info, patch.object(QMessageBox, "warning") as warning:
+                    BT2152App.on_insitu_finished(gui, success, msg, [0.05, 0.1] if success else [])
+                if msg.startswith("校準完成，但"):
+                    warning.assert_called_once_with(gui, "存檔失敗", msg)
+                    info.assert_not_called()
+                assert gui._cal_valid is success
+                BT2152App._refresh_controls(gui)
+                gui.btn_start.setEnabled.assert_called_once_with(bool(channels) and success and not unconfirmed)
+
     # OCV 輸入無效時保留既有校準與測試按鈕狀態。
     for min_v in ("garbage", "2.7", "4.4"):
-        gui = Mock()
-        gui._io_busy = False
-        gui._cal_valid = True
+        gui = _mock_gui(_cal_valid=True)
         gui.min_ocv_input.text.return_value = min_v
         with patch.object(QMessageBox, "warning"):
             BT2152App.start_ocv(gui)
@@ -2313,28 +2688,36 @@ def _selftest_wire_res():
         gui.btn_start.setEnabled.assert_not_called()
         gui._run_io.assert_not_called()
 
-    # 未經真機驗證：重建成功／失敗，以及 ABORt 重開 session，均撤銷舊校準。
+    # 即使位址相同，每次 OCV 也須關閉原連線，重建失敗不可沿用校準。
     for fail in (False, True):
-        gui = Mock()
-        gui._cal_valid = True
-        gui.inst = MockInstrument()
+        old = Mock(address="test-address")
+        gui = _mock_gui(inst=old, _cal_valid=True)
         gui.rm.open_resource.side_effect = OSError("連線失敗") if fail else None
+        gui.rm.open_resource.return_value.query.return_value = MockInstrument.idn
         try:
-            BT2152App._connect_blocking(gui, False, "test-address", True)
+            BT2152App._connect_blocking(gui, False, "test-address")
         except OSError:
-            assert fail
-        assert gui._cal_valid is False
-        gui = Mock()
-        gui._cal_valid = True
-        gui.inst.write.side_effect = OSError("中斷失敗")
-        gui.rm.open_resource.side_effect = OSError("連線失敗") if fail else None
-        try:
-            BT2152App._abort_inst(gui, True)
-        except RuntimeError:
-            assert fail
+            assert fail and gui.inst is None
+        else:
+            assert not fail and isinstance(gui.inst, VisaLink)
+        old.close.assert_called_once_with()
         assert gui._cal_valid is False
 
-    print("_selftest_wire_res 全部通過")
+    print("_selftest_lifecycle 全部通過")
+
+
+def _selftest_markers():
+    window = BT2152App()
+    try:
+        window.show()
+        window.time_data.extend([5.0, 10.0])
+        window._toggle_pin_marker(5.0)
+        window._toggle_pin_marker(10.0)
+        assert len(window.pinned_markers) == 2
+    finally:
+        window._force_close = True
+        window.close()
+    print("_selftest_markers 全部通過")
 
 
 def _selftest_wait_available():
@@ -2408,28 +2791,11 @@ def _selftest_wait_available():
 
 
 def _selftest_fetch_completed():
-    """#11：停止中或停止按鈕停用時忽略完成訊號；正常停止成功才提示。"""
-    from unittest.mock import Mock, patch
-
-    for stopping, enabled in ((True, True), (True, False), (False, False), (False, True)):
-        gui = Mock()
-        gui._stopping = stopping
-        gui.btn_stop.isEnabled.return_value = enabled
-        with patch.object(QMessageBox, "information") as information:
-            BT2152App.on_fetch_completed(gui)
-            if stopping or not enabled:
-                gui.stop_test.assert_not_called()
-            else:
-                gui.stop_test.assert_called_once()
-                on_done = gui.stop_test.call_args.kwargs["on_done"]
-                on_done(False)
-                information.assert_not_called()
-                on_done(True)
-                information.assert_called_once_with(
-                    gui, "測試完成", "儀器已達記錄上限，自動停止")
-            if stopping or not enabled:
-                information.assert_not_called()
-    print("_selftest_fetch_completed 全部通過")
+    """保留既有 --selftest 入口，完成訊號斷言已併入啟停測試。"""
+    _selftest_contract()
+    _selftest_start_stop()
+    _selftest_lifecycle()
+    _selftest_markers()
 
 
 def _selftest_fetch_alignment():
