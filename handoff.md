@@ -26,7 +26,7 @@ Keysight BT2152A/B 電池阻抗/漏電流測試儀控制程式（PyQt5 + pyvisa�
 
 > **Phase 0 架構更新（以下新行為均未經真機驗證）**：
 
-- **唯一真機 session 包裝 `VisaLink`**（未經真機驗證）：`BT2152App.inst` 與 `FetchThread` 共用同一個 `VisaLink` 實例，避免任一方重建連線後另一方持有失效 handle。`query()` 拋任何例外即設實例旗標 `suspect=True` 並原樣重拋（後續查詢、寫入或關閉皆不清，僅於 `_open()` 通過 `*IDN?` 與序號核對並指派新 session 後清除；開啟失敗保留，重建後讀錯佇列逾時仍會再標）。逾時或斷線時呼叫 `resync()` 關閉舊 session、重開新 session、以 `*IDN?` 確認同步並核對序號（`_idn_serial()`）；序號不符拋 `_IdentityMismatch` 且不對新機送任何寫入指令；重建後設 `rebuilt=True` 使導線校準失效，並以 `_drain_errors()` 讀空錯誤佇列。**嚴禁呼叫 `raw.clear()`**（手冊 L1682–1693：Device Clear 會中止進行中的量測）與 `*CLS`（僅清介面佇列、會抹掉診斷證據）。`MockInstrument` 提供同介面（`is_sim=True`、`address="模擬"`、`idn`、`rebuilt`、`suspect`、`resync()` 同步清 `suspect`），全檔以 `inst.is_sim` 判斷模擬模式。
+- **唯一真機 session 包裝 `VisaLink`**（未經真機驗證）：`BT2152App.inst` 與 `FetchThread` 共用同一個 `VisaLink` 實例，避免任一方重建連線後另一方持有失效 handle。底層 `_raw.query(cmd)` 拋例外即設實例旗標 `suspect=True` 並原樣重拋（已關閉檢查在 `try` 外不設旗標；後續查詢、寫入或關閉皆不清，僅於 `_open()` 通過 `*IDN?` 與序號核對並指派新 session 後清除；開啟失敗保留，重建後讀錯佇列逾時仍會再標）。逾時或斷線時呼叫 `resync()` 關閉舊 session、重開新 session、以 `*IDN?` 確認同步並核對序號（`_idn_serial()`）；序號不符拋 `_IdentityMismatch` 且不對新機送任何寫入指令；重建後設 `rebuilt=True` 使導線校準失效，並以 `_drain_errors()` 讀空錯誤佇列。**嚴禁呼叫 `raw.clear()`**（手冊 L1682–1693：Device Clear 會中止進行中的量測）與 `*CLS`（僅清介面佇列、會抹掉診斷證據）。`MockInstrument` 提供同介面（`is_sim=True`、`address="模擬"`、`idn`、`rebuilt`、`suspect`、`resync()` 同步清 `suspect`），全檔以 `inst.is_sim` 判斷模擬模式。
 - **共用 SCPI 守門 helper**（未經真機驗證）：`_drain_errors()`（上限 64 筆，涵蓋 20 筆介面佇列＋全域佇列，寫入日誌）、`_is_measuring()`（`STAT:OPER:COND?` bit 4）、`_wait_not_measuring()`、`_ensure_idle()`（所有 `INIT`/`CAL` 前呼叫，儀器忙碌時拋 `_StartRejected`，不自動中止非本程式啟動的測試）。
 - **單一按鈕／狀態列推導 `_refresh_controls()` 與 `_refresh_status()`**（未經真機驗證）：
   - `btn_detect`、`btn_cal`、`btn_start`、`btn_stop`、`btn_search`、`chk_sim_mode`、`io_addr_input` 七個元件的啟用狀態僅由 `_refresh_controls()` 依 `_closing`、`_io_busy`、`_worker`、`_test_active`、`_inst_unconfirmed`、`_target_dirty`、`_cal_ok()`（`_cal_valid and inst is not None and not inst.rebuilt`）與 `active_channels` 統一推導。
@@ -198,8 +198,9 @@ python3 probe_bt2152.py --drain-errors          # 讀出並清除錯誤佇列（
 - **T5（啟停／fatal／計時）**：CSV 開檔與表頭成功才設 `_test_active` 並送 `INIT`（失敗不動舊圖與儀器）、`INIT` 錯誤區分 `-213`/未啟動與已啟動、首筆資料到達才起算總時長（匹配超 900 秒警告）、補抓總時限 30 秒、`ABORt` 後若 session 待同步則先 `resync()` 再確認 Measuring 歸零、區分完成與資料不完整警告、fatal 保留期限但不自動 `ABORt`。
 - **T6（連線／回呼／關窗）**：入口全面守門、搜尋結果未變不撤銷校準、OCV 排除/NaN 顯示、完整非同步關窗狀態機（`_continue_close`/`_ask_close_unconfirmed`/`_on_close_timeout`）、閒置關窗 0 次 `ABORt`。
 - **T7（標記線）**：選用未被佔用的 `MARKER_COLORS`、NaN 顯示 `N/A`。
+- **T9 驗收與 R1–R3 收尾（`e16ba8a`、`d4f073a`）**：修正 OCV／校準守門階段關窗誤送 `ABORt`（`_PollingThread.issued`）、關窗 30 秒逾時後已送出作業保留中斷權（R1）、`VisaLink`/`MockInstrument` `suspect` 旗標與 `_abort_inst` 雙條件重同步（R2）、自檢防卡住與送出前取消／突變覆蓋（R3）。離線驗收通過 7 組 `--selftest`、5 份並行 strict smoke、44/44 獨立假 VISA 故障注入（F1–F16＋X1–X7）與 11/11 突變測試；Wave 1–2 的 7 個已合併子 worktree 與本地分支已清理。目前位於分支 `vboys60-dev/chore-project-review`，尚未 push 或合併至 `main`。
 
-**以上全部 Phase 0 新行為皆僅通過離線 `--selftest`、5 份並行 strict smoke 與假儀器 probe 檢查，未經真機驗證。**
+**以上全部 Phase 0 與 R1–R3 新行為皆僅通過離線驗證，尚未接真機驗證（含校準期間 Measuring 位元語意、停機延遲與實際 VISA session 重建）。**
 
 ### 歷史待辦與決策記錄（2026-11-11；部分項目已由 Phase 0 取代）
 
