@@ -1723,7 +1723,9 @@ class BT2152App(QMainWindow):
             QMessageBox.information(self, "標記已達上限", "最多同時釘選 2 條標記線，請先清除部分標記。")
             return
 
-        color = MARKER_COLORS[len(self.pinned_markers) % len(MARKER_COLORS)]
+        used_colors = {m['color'] for m in self.pinned_markers}
+        color = next((c for c in MARKER_COLORS if c not in used_colors),
+                     MARKER_COLORS[len(self.pinned_markers) % len(MARKER_COLORS)])
         pen = pg.mkPen(color, width=1.2, style=Qt.DashLine)
         marker = {
             'time': t,
@@ -1789,8 +1791,12 @@ class BT2152App(QMainWindow):
             for ch in target_channels:
                 v_vals = v_snapshot.get(ch, [])
                 i_vals = i_snapshot.get(ch, [])
-                v_str = f"{v_vals[idx]:.3f}V" if idx < len(v_vals) else "N/A"
-                i_str = f"{i_vals[idx]:.3f}uA" if idx < len(i_vals) else "N/A"
+                v_str = (f"{v_vals[idx]:.3f}V"
+                         if idx < len(v_vals) and not math.isnan(v_vals[idx])
+                         else "N/A")
+                i_str = (f"{i_vals[idx]:.3f}uA"
+                         if idx < len(i_vals) and not math.isnan(i_vals[idx])
+                         else "N/A")
                 rows.append(f"CH{ch}: V={v_str}, I={i_str}")
             blocks.append(f"<div style='color:{color}'>" + "<br>".join(rows) + "</div>")
 
@@ -2710,10 +2716,41 @@ def _selftest_markers():
     window = BT2152App()
     try:
         window.show()
-        window.time_data.extend([5.0, 10.0])
+        window.current_interval = 5.0
+        window.active_channels = [1, 2]
+        window.channel_display = {1: True, 2: True}
+        window.time_data.extend([5.0, 10.0, 15.0])
+        window.v_data[1].extend([3.5, float('nan'), 3.8])
+        window.i_data[1].extend([10.0, 12.345, float('nan')])
+        window.v_data[2].extend([3.6, 3.7, float('nan')])
+        window.i_data[2].extend([11.0, float('nan'), float('nan')])
+
+        # 釘 A、B -> 刪 A -> 再釘 C：B 與 C 顏色不得相同
         window._toggle_pin_marker(5.0)
         window._toggle_pin_marker(10.0)
         assert len(window.pinned_markers) == 2
+        color_a, color_b = window.pinned_markers[0]['color'], window.pinned_markers[1]['color']
+        assert color_a != color_b
+
+        window._toggle_pin_marker(5.0)  # 刪 A
+        assert len(window.pinned_markers) == 1
+        assert window.pinned_markers[0]['time'] == 10.0
+
+        window._toggle_pin_marker(15.0)  # 釘 C
+        assert len(window.pinned_markers) == 2
+        colors = {m['time']: m['color'] for m in window.pinned_markers}
+        assert colors[10.0] == color_b
+        assert colors[15.0] != color_b
+        assert colors[15.0] == MARKER_COLORS[0]
+
+        # NaN 顯示 N/A（不帶單位），且面板 HTML 不含 nan
+        html = window.marker_info_item.textItem.toHtml()
+        plain = window.marker_info_item.textItem.toPlainText()
+        assert "nan" not in html.lower(), f"HTML 不得含 nan：{html}"
+        assert "CH1: V=N/A, I=12.345uA" in plain, plain
+        assert "CH2: V=3.700V, I=N/A" in plain, plain
+        assert "CH1: V=3.800V, I=N/A" in plain, plain
+        assert "CH2: V=N/A, I=N/A" in plain, plain
     finally:
         window._force_close = True
         window.close()
