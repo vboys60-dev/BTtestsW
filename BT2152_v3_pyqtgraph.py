@@ -538,6 +538,15 @@ def _expected_total_points(test_minutes, interval):
 
 
 class FetchThread(QThread):
+    V_ABS_MAX = 6.0
+    I_ABS_MAX_A = 0.015
+    TEMP_RANGE = (-100, 200)
+    RESYNC_GIVEUP_S = 600
+    RESYNC_RETRY_S = 10
+
+    class _ResyncFailed(RuntimeError):
+        """重建連線失敗，與一般擷取失敗分開計時。"""
+
     update_signal = pyqtSignal()
     completed_signal = pyqtSignal()  # #11 未經真機驗證：預期點數已全數寫入。
     error_signal = pyqtSignal(str)
@@ -564,7 +573,10 @@ class FetchThread(QThread):
         self.expected_total_points = expected_total_points
         self._error_streak = 0
         self._temp_error_streak = 0
-        self._temp_short_warned = False  # 溫度 log 落後只警告一次，避免每批洗版
+        self._needs_resync = False
+        self._resync_since = None
+        self._range_retry = set()  # 此 offset 已因超範圍而要求重讀的 log
+        self._recovery_pending = False
         self._fatal_error = False
         self._csv_error = False
         self._fatal_notified = False  # GUI 已對 fatal 彈過提示（停止時據此決定是否補報）
@@ -589,36 +601,86 @@ class FetchThread(QThread):
     def _max_points_per_batch(self):
         return max(1, MAX_ASCII_VALUES // max(1, len(self.active_channels)))
 
+    def _warn(self, message):
+        self._recovery_pending = True
+        self.error_signal.emit(message)
+
+    def _query(self, cmd):
+        try:
+            return self.inst.query(cmd)
+        except Exception:
+            # 逾時的回應可能留在 session，下一個查詢前必須先隔離。
+            self._needs_resync = True
+            raise
+
+    def _points(self, kind):
+        try:
+            return int(self._query(f"FETC:{kind}:LOG:POIN?"))
+        except ValueError:
+            self._needs_resync = True
+            raise
+
+    def _validate_values(self, cmd, values, low, high):
+        """在原始單位檢查，避免把遲到的電壓回應當成電流。"""
+        invalid = 0
+        for idx, value in enumerate(values):
+            if low <= value <= high:
+                continue
+            # +inf 也大於 sentinel 門檻，須當成異常值重讀。
+            if math.isfinite(value) and value > SENTINEL_THRESHOLD:
+                values[idx] = _nan_if_sentinel(value)
+                continue
+            if cmd not in self._range_retry:
+                self._range_retry.add(cmd)
+                self._needs_resync = True
+                raise ValueError(f"{cmd} offset={self.current_offset} 數值超範圍：{value}，將重新同步後重讀")
+            values[idx] = float('nan')
+            invalid += 1
+        if invalid:
+            self._warn(f"{cmd} offset={self.current_offset} 重讀仍有 {invalid} 筆超範圍，已補 NaN")
+        else:
+            self._range_retry.discard(cmd)
+        return values
+
     def _fetch_log(self, cmd, points_to_read, expected):
         """撈一批 log 並驗證長度。長度不符就整批丟棄（丟例外），不寫入任何 deque、
         不推進 offset，下一輪重取。一旦讓半批寫進去，time_data 與 v_data[ch] 會永久
         錯開，之後每次 update_plot() 都丟 X and Y arrays must be the same shape。"""
         active_str = ",".join(map(str, self.active_channels))
-        raw = self.inst.query(f"{cmd} {points_to_read}, {self.current_offset}, (@{active_str})").strip().split(',')
-        if len(raw) != expected:
-            raise ValueError(f"{cmd} 回傳 {len(raw)} 筆，預期 {expected} 筆（回應可能被截斷）")
-        return [_nan_if_sentinel(float(x)) for x in raw]
+        raw = self._query(f"{cmd} {points_to_read}, {self.current_offset}, (@{active_str})").strip().split(',')
+        try:
+            if len(raw) != expected:
+                raise ValueError(f"{cmd} 回傳 {len(raw)} 筆，預期 {expected} 筆（回應可能被截斷）")
+            values = [float(x) for x in raw]
+        except ValueError:
+            self._needs_resync = True
+            raise
+        limit = self.V_ABS_MAX if cmd == "FETC:VOLT:LOG?" else self.I_ABS_MAX_A
+        return self._validate_values(cmd, values, -limit, limit)
 
     def _fetch_new_temperatures(self, points_to_read):
-        """溫度 log 與電壓 log 由儀器以同一個 tint 記錄，索引一一對應，所以直接用
-        current_offset 當基準，不再維護獨立的 temp_offset —— 獨立 offset 在兩邊點數不同步時
-        會讓 temp_data 比 time_data 短，line_temp.setData() 直接丟 shape mismatch。
-        取不到就回較短的 list，由呼叫端補 NaN，時間軸一律以電壓 log 為準。"""
+        """溫度與電壓／電流共用 offset，缺少的點不回填。"""
+        cmd = "FETC:TEMP:LOG?"
         try:
-            pts_str = self.inst.query("FETC:TEMP:LOG:POIN?").strip()
-            available = int(pts_str) if pts_str else 0
+            available = self._points("TEMP")
             temp_to_read = min(points_to_read, available - self.current_offset)
             values = []
             if temp_to_read > 0:
-                temp_str = self.inst.query(f"FETC:TEMP:LOG? {temp_to_read}, {self.current_offset}").strip().split(',')
-                # 9.91E37 代表外部感測器未接
-                values = [None if float(v) > SENTINEL_THRESHOLD else float(v) for v in temp_str[:temp_to_read]]
-            self._temp_error_streak = 0
-            return values
+                raw = self._query(f"{cmd} {temp_to_read}, {self.current_offset}").strip()
+                values = [float(v) for v in raw.split(',')] if raw else []
+                if len(values) > temp_to_read:
+                    raise ValueError(f"回傳 {len(values)} 筆，超過要求的 {temp_to_read} 筆")
+        except _IdentityMismatch:
+            raise
         except Exception as e:
-            self._temp_error_streak += 1
-            self.error_signal.emit(f"溫度擷取錯誤（連續 {self._temp_error_streak} 次；本批補 NaN）: {e}")
-            return []
+            self._needs_resync = True
+            return [], f"溫度擷取錯誤（本批補 NaN）：{e}"
+
+        # 數值異常與查詢失敗分開處理，第一次超範圍要連同電壓／電流整批重讀。
+        self._validate_values(cmd, values, *self.TEMP_RANGE)
+        if len(values) < points_to_read:
+            return values, f"溫度 log 落後（本批缺 {points_to_read - len(values)} 點，已補 NaN、不回填）"
+        return values, None
 
     def _fetch_once(self, allow_comm_fatal=False):
         """撈一批資料並寫出。回傳 True 表示這輪有進度（可能還有欠的點，可立刻再撈下一批）。"""
@@ -628,11 +690,26 @@ class FetchThread(QThread):
         if (self.expected_total_points is not None
                 and self.current_offset >= self.expected_total_points):
             return False
-        pts_str = self.inst.query("FETC:VOLT:LOG:POIN?").strip()
-        if not pts_str:
-            return False
+        if self._needs_resync:
+            if self._resync_since is None:
+                self._resync_since = time.monotonic()
+            try:
+                self.inst.resync()
+            except _IdentityMismatch:
+                raise
+            except Exception as e:
+                raise self._ResyncFailed(str(e)) from e
+            self._needs_resync = False
+            self._resync_since = None
 
-        remaining = int(pts_str) - self.current_offset
+        counts = []
+        if self.fetch_v:
+            counts.append(self._points("VOLT"))
+        if self.fetch_i:
+            counts.append(self._points("CURR"))
+        remaining = min(counts) - self.current_offset
+        if remaining < 0:
+            raise ValueError("儀器 log 點數倒退，可能已重啟或清除資料")
         if self.expected_total_points is not None:
             remaining = min(remaining, self.expected_total_points - self.current_offset)
         if remaining <= 0:
@@ -644,7 +721,7 @@ class FetchThread(QThread):
         # 電壓／電流 query 在寫入之前完成；溫度失敗則獨立警告並補 NaN。
         v_vals = self._fetch_log("FETC:VOLT:LOG?", points_to_read, expected) if self.fetch_v else []
         i_vals = [v * 1e6 for v in self._fetch_log("FETC:CURR:LOG?", points_to_read, expected)] if self.fetch_i else []
-        temp_vals = self._fetch_new_temperatures(points_to_read) if self.fetch_temp else []
+        temp_vals, temp_error = self._fetch_new_temperatures(points_to_read) if self.fetch_temp else ([], None)
 
         rows = []
         for pt_idx in range(points_to_read):
@@ -656,14 +733,14 @@ class FetchThread(QThread):
                 flat_idx = ch_idx * points_to_read + pt_idx
                 if self.fetch_v:
                     v = v_vals[flat_idx]
-                    row_data.append("" if math.isnan(v) else f"{v:.3f}")
+                    row_data.append("" if math.isnan(v) else f"{v:.6f}")
                 if self.fetch_i:
                     i_val = i_vals[flat_idx]
                     row_data.append("" if math.isnan(i_val) else f"{i_val:.3f}")
 
             if self.fetch_temp:
                 t_val = temp_vals[pt_idx] if pt_idx < len(temp_vals) else None
-                row_data.append("" if t_val is None else f"{t_val:.2f}")
+                row_data.append("" if t_val is None or math.isnan(t_val) else f"{t_val:.2f}")
 
             rows.append(row_data)
 
@@ -674,9 +751,7 @@ class FetchThread(QThread):
         except (OSError, ValueError) as e:
             # CSV 可能已寫入部分資料，不能重試同一批，否則 deque 與 CSV 都會重複。
             self._csv_error = True
-            self._fatal_error = True
-            self.stop()
-            self.fatal_signal.emit(f"CSV 寫入失敗，已停止擷取，不再重試：{e}")
+            self._fatal(f"CSV 寫入失敗，已停止擷取，不再重試：{e}")
             return False
 
         # 整批寫入並 flush 成功後，才讓圖表看見這批資料。
@@ -694,20 +769,27 @@ class FetchThread(QThread):
                     t_val = temp_vals[pt_idx] if pt_idx < len(temp_vals) else None
                     self.temp_data.append(float('nan') if t_val is None else t_val)
 
-        # 溫度 log 落後時本批補 NaN 且之後不回填（offset 與電壓共用）；查詢例外已另行警告，不重複。
-        if (self.fetch_temp and not self._temp_short_warned
-                and self._temp_error_streak == 0 and len(temp_vals) < points_to_read):
-            self._temp_short_warned = True
-            self.error_signal.emit(
-                f"溫度 log 落後電壓 log（本批缺 {points_to_read - len(temp_vals)} 點，已補 NaN、不回填）；"
-                "後續落後不再提示")
-        if self.fetch_temp and temp_vals:
-            last_valid = temp_vals[-1]
-            self.temp_signal.emit(last_valid if last_valid is not None else float('nan'))
-
         self.current_offset += points_to_read
+        if temp_error:
+            self._temp_error_streak += 1
+            if self._temp_error_streak == 1 or self._temp_error_streak % 100 == 0:
+                self._warn(f"{temp_error}（連續 {self._temp_error_streak} 次）")
+        else:
+            self._temp_error_streak = 0
+            if self._recovery_pending and not self._range_retry:
+                self._recovery_pending = False
+                self.recovered_signal.emit()
+        self._range_retry.clear()
+        if self.fetch_temp and temp_vals:
+            self.temp_signal.emit(temp_vals[-1])
+
         self.update_signal.emit()
         return True
+
+    def _fatal(self, message):
+        self._fatal_error = True
+        self.stop()
+        self.fatal_signal.emit(message)
 
     def run(self):
         sleep_time = self._poll_sleep_seconds()
@@ -725,14 +807,23 @@ class FetchThread(QThread):
                     self.stop()
                     self.completed_signal.emit()
                     return
+            except _IdentityMismatch as e:
+                self._fatal(f"儀器識別不符，已停止擷取：{e}")
+                return
+            except self._ResyncFailed as e:
+                elapsed = time.monotonic() - self._resync_since
+                if elapsed >= self.RESYNC_GIVEUP_S:
+                    self._fatal(f"重新同步連續失敗 {elapsed:.0f} 秒，已停止擷取：{e}")
+                    return
+                self._warn(f"重新同步失敗（已經過 {elapsed:.0f} 秒），將重試：{e}")
+                self._stop_event.wait(min(self.RESYNC_RETRY_S, self.RESYNC_GIVEUP_S - elapsed))
+                continue
             except Exception as e:
                 progressed = False
                 self._error_streak += 1
-                self.error_signal.emit(f"擷取資料錯誤({self._error_streak}/{MAX_ERROR_STREAK}): {str(e)}")
+                self._warn(f"擷取資料錯誤({self._error_streak}/{MAX_ERROR_STREAK}): {e}")
                 if self._error_streak >= MAX_ERROR_STREAK:
-                    self._fatal_error = True
-                    self.is_running = False
-                    self.fatal_signal.emit(f"連續 {MAX_ERROR_STREAK} 次擷取失敗，已停止擷取：{str(e)}")
+                    self._fatal(f"連續 {MAX_ERROR_STREAK} 次擷取失敗，已停止擷取：{e}")
                     return
 
             if not progressed:
@@ -2951,20 +3042,21 @@ def _selftest_fetch_alignment():
     不變式：len(time_data) == len(v_data[ch]) == len(i_data[ch]) == len(temp_data)。
     一旦破壞，update_plot() 會永久丟 "X and Y arrays must be the same shape"，且無法恢復。
     """
+    from io import StringIO
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    check = TestCase()
     assert _expected_total_points(5 * 24 * 60, 5) == 86400
     assert _expected_total_points(1, 7) == 9
 
-    class _NullSink:
-        def writerow(self, row): pass
-        def flush(self): pass
-
-    def make_thread(inst, channels, fetch_temp=True, expected_total_points=None):
-        sink = _NullSink()
+    def make_thread(inst, channels, fetch_temp=True, expected_total_points=None, fetch_v=True, fetch_i=True):
+        sink = StringIO()
         time_data, temp_data = deque(), deque()
         v_data = {i: deque() for i in range(1, 33)}
         i_data = {i: deque() for i in range(1, 33)}
-        t = FetchThread(inst, channels, 5, True, True, fetch_temp,
-                        sink, sink, threading.Lock(),
+        t = FetchThread(inst, channels, 5, fetch_v, fetch_i, fetch_temp,
+                        csv.writer(sink), sink, threading.Lock(),
                         time_data, v_data, i_data, temp_data,
                         expected_total_points=expected_total_points)
         return t
@@ -2981,7 +3073,7 @@ def _selftest_fetch_alignment():
         """電壓 log 故意少回幾筆，模擬回應超過 8192 值上限而被截斷。"""
         def query(self, cmd):
             cmd = cmd.strip()
-            if cmd == "FETC:VOLT:LOG:POIN?":
+            if cmd in ("FETC:VOLT:LOG:POIN?", "FETC:CURR:LOG:POIN?"):
                 return "3"
             if cmd.startswith("FETC:VOLT:LOG?"):
                 return "3.7,3.7,3.7,3.7"          # 2 通道 × 3 點應為 6 筆，只回 4 筆
@@ -3003,6 +3095,7 @@ def _selftest_fetch_alignment():
         raise AssertionError("回應被截斷卻沒有拋例外")
     check_invariant(t, 0)
     assert t.current_offset == 0, t.current_offset
+    assert t._needs_resync and not t.csv_file.getvalue()
 
     class _LaggingTempInst(_TruncatingInst):
         """溫度 log 落後電壓 log，是真機才會出現、模擬模式測不到的情境。"""
@@ -3063,6 +3156,8 @@ def _selftest_fetch_alignment():
                 self.points += 1
                 assert self.points <= 3, "達預期點數後不得繼續查詢"
                 return str(self.points)
+            if cmd == "FETC:CURR:LOG:POIN?":
+                return str(self.points)
             if cmd.startswith("FETC:VOLT:LOG?"):
                 return "3.7,3.7"  # 2 通道 × 1 點
             if cmd.startswith("FETC:CURR:LOG?"):
@@ -3083,7 +3178,7 @@ def _selftest_fetch_alignment():
     # 即使 POIN? 超出預期，上限仍為 3；達上限後連停止補抓也不得再 query。
     class _OverLimitInst(_LaggingTempInst):
         def query(self, cmd):
-            if cmd == "FETC:VOLT:LOG:POIN?":
+            if cmd in ("FETC:VOLT:LOG:POIN?", "FETC:CURR:LOG:POIN?"):
                 return "8"
             return super().query(cmd)
 
@@ -3094,6 +3189,7 @@ def _selftest_fetch_alignment():
         def query(self, cmd):
             raise AssertionError("達預期點數後不得再查詢")
     t.inst = _NoQueryAfterLimit()
+    t._needs_resync = True
     assert t._fetch_once() is False
     assert t.current_offset == 3
 
@@ -3103,12 +3199,13 @@ def _selftest_fetch_alignment():
     class _BigBacklogInst(_TruncatingInst):
         def query(self, cmd):
             cmd = cmd.strip()
-            if cmd == "FETC:VOLT:LOG:POIN?":
+            if cmd in ("FETC:VOLT:LOG:POIN?", "FETC:CURR:LOG:POIN?"):
                 return "100000"                   # 大量積欠點數
             if cmd.startswith("FETC:VOLT:LOG?") or cmd.startswith("FETC:CURR:LOG?"):
                 n = int(cmd.split()[1].rstrip(","))
                 requested.append(n)
-                return ",".join(["3.7"] * (n * 32))
+                value = "3.7" if "VOLT" in cmd else "1e-6"
+                return ",".join([value] * (n * 32))
             if cmd == "FETC:TEMP:LOG:POIN?":
                 return "0"
             return super().query(cmd)
@@ -3164,7 +3261,9 @@ def _selftest_fetch_alignment():
                 def query(self, cmd):
                     raise AssertionError("CSV fatal 後不得重抓")
             t.inst = _NoQueryInst()
+            t._needs_resync = True
             assert t._fetch_once() is False
+            assert t._fetch_once(allow_comm_fatal=True) is False
             assert sink.calls == calls
             check_invariant(t, 0)
 
@@ -3190,6 +3289,217 @@ def _selftest_fetch_alignment():
         assert len(errors) == 1 and not fatals
         assert t._temp_error_streak == 1 and t._error_streak == 0
         assert t.current_offset == 3 and not t._fatal_error
+        assert t._needs_resync
+
+    class _LogInst:
+        """單通道，逾時後所有查詢都會拿到遲到回應，直到重建 session。"""
+        def __init__(self, points=3):
+            self.points = dict.fromkeys(("VOLT", "CURR", "TEMP"), points)
+            self.replies = {}
+            self.late = None
+            self.calls = []
+
+        def resync(self):
+            self.calls.append("resync")
+            self.late = None
+
+        def query(self, cmd):
+            self.calls.append(cmd)
+            if self.late is not None:
+                return self.late
+            kind = cmd.split(":")[1]
+            if cmd.endswith(":POIN?"):
+                return str(self.points[kind])
+            count, offset = map(int, cmd.split("?")[1].split(",")[:2])
+            pattern = {"VOLT": "3.{:06d}", "CURR": "{}e-6", "TEMP": "{}.25"}[kind]
+            data = ",".join(pattern.format(i) for i in range(offset + 1, offset + count + 1))
+            reply = self.replies.get(kind, data)
+            if isinstance(reply, Exception):
+                self.late = data
+                raise reply
+            return reply
+
+    def csv_rows(t):
+        return list(csv.reader(StringIO(t.csv_file.getvalue())))
+
+    # (7) 非零 offset 電壓逾時：正常輪詢及手動停止補抓均先重建，再原位重讀。
+    for manual in (False, True):
+        inst = _LogInst(1)
+        t = make_thread(inst, [1])
+        assert t._fetch_once()
+        first_csv = t.csv_file.getvalue()
+        inst.points.update(VOLT=3, CURR=3, TEMP=3)
+        inst.replies["VOLT"] = TimeoutError("電壓逾時")
+        with check.assertRaises(TimeoutError):
+            t._fetch_once()
+        check_invariant(t, 1)
+        assert t._needs_resync and t.current_offset == 1 and t.csv_file.getvalue() == first_csv
+        assert inst.late == "3.000002,3.000003"
+        assert inst.calls[-1] == "FETC:VOLT:LOG? 2, 1, (@1)"
+        inst.replies.clear()
+        inst.calls.clear()
+        if manual:
+            t._fatal_error = True
+            t.stop()
+            assert not t._fetch_once() and not inst.calls
+        assert t._fetch_once(allow_comm_fatal=manual)
+        assert inst.calls[:4] == ["resync", "FETC:VOLT:LOG:POIN?", "FETC:CURR:LOG:POIN?",
+                                  "FETC:VOLT:LOG? 2, 1, (@1)"], inst.calls
+        assert t.current_offset == 3 and not t._needs_resync and t._fatal_error == manual
+        assert list(t.time_data) == [5, 10, 15]
+        assert list(t.v_data[1]) == [3.000001, 3.000002, 3.000003]
+        assert list(t.i_data[1]) == [1, 2, 3] and list(t.temp_data) == [1.25, 2.25, 3.25]
+        assert csv_rows(t) == [["5.0", "3.000001", "1.000", "1.25"],
+                               ["10.0", "3.000002", "2.000", "2.25"],
+                               ["15.0", "3.000003", "3.000", "3.25"]]
+
+    # (8) 僅查勾選的 log，兩者取小值；任一倒退均不能視為「尚無新點」。
+    for fetch_v, fetch_i, nv, ni, expected in ((True, False, 3, 0, 3), (False, True, 0, 2, 2),
+                                               (True, True, 3, 2, 2), (True, True, 1, 3, 1)):
+        inst = _LogInst()
+        inst.points.update(VOLT=nv, CURR=ni)
+        t = make_thread(inst, [1], fetch_temp=False, fetch_v=fetch_v, fetch_i=fetch_i)
+        assert t._fetch_once() and t.current_offset == expected
+        assert len(t.v_data[1]) == (expected if fetch_v else 0)
+        assert len(t.i_data[1]) == (expected if fetch_i else 0)
+        assert all(("VOLT" in cmd and fetch_v) or ("CURR" in cmd and fetch_i) for cmd in inst.calls)
+        inst.points["VOLT" if nv == expected else "CURR"] = expected - 1
+        with check.assertRaisesRegex(ValueError, "儀器 log 點數倒退"):
+            t._fetch_once()
+        assert t.current_offset == expected and len(csv_rows(t)) == expected
+
+    # (9) 電流回應混入電壓或無法解析：不可提交，重讀正常才寫入。
+    for reply in ("1e-6,3.7,3e-6", "1e-6,?,3e-6"):
+        inst = _LogInst()
+        inst.replies["CURR"] = reply
+        t = make_thread(inst, [1])
+        with check.assertRaises(ValueError):
+            t._fetch_once()
+        check_invariant(t, 0)
+        assert t.current_offset == 0 and t._needs_resync and not csv_rows(t)
+        inst.replies.clear()
+        assert t._fetch_once() and inst.calls.count("resync") == 1
+        assert list(t.i_data[1]) == [1, 2, 3]
+
+    # 重讀仍異常只捨棄該值。正負邊界有效，非有限值（尤其 +inf）不可當作 sentinel。
+    for kind, reply, col, limits in (("VOLT", "-6,6.1,6", 1, (-6, 6)),
+                                     ("CURR", "-.015,-.016,.015", 2, (-15000, 15000)),
+                                     ("TEMP", "-100,201,200", 3, (-100, 200)),
+                                     ("VOLT", "3,nan,4", 1, (3, 4)),
+                                     ("TEMP", "23,inf,24", 3, (23, 24))):
+        inst = _LogInst()
+        inst.replies[kind] = reply
+        t = make_thread(inst, [1])
+        errors, recovered = [], []
+        t.error_signal.connect(errors.append)
+        t.recovered_signal.connect(lambda: recovered.append(t.current_offset))
+        with check.assertRaisesRegex(ValueError, "超範圍"):
+            t._fetch_once()
+        check_invariant(t, 0)
+        assert t.current_offset == 0 and t._needs_resync and not csv_rows(t)
+        assert t._fetch_once() and inst.calls.count("resync") == 1
+        check_invariant(t, 3)
+        data = (t.v_data[1], t.i_data[1], t.temp_data)[col - 1]
+        assert (data[0], data[2]) == limits and math.isnan(data[1])
+        assert csv_rows(t)[1][col] == "" and sum(row.count("") for row in csv_rows(t)) == 1
+        assert len(errors) == 1 and "NaN" in errors[0] and not recovered
+        inst.replies.clear()
+        inst.points.update(VOLT=4, CURR=4, TEMP=4)
+        assert t._fetch_once() and recovered == [4] and not t._fatal_error
+
+    inst = _LogInst(1)
+    inst.replies = dict.fromkeys(inst.points, "9.91E37")
+    t = make_thread(inst, [1])
+    assert t._fetch_once() and not t._needs_resync
+    assert all(math.isnan(d[0]) for d in (t.v_data[1], t.i_data[1], t.temp_data))
+    assert csv_rows(t) == [["5.0", "", "", ""]]
+
+    # (10) 溫度實際回應不足、多筆或逾時。後兩種不能再使用原 session。
+    for reply, short in (("25,26", True), ("25,26,27,28", False), (TimeoutError(), False)):
+        inst = _LogInst()
+        inst.replies["TEMP"] = reply
+        t = make_thread(inst, [1])
+        errors, recovered = [], []
+        t.error_signal.connect(errors.append)
+        t.recovered_signal.connect(lambda: recovered.append(t.current_offset))
+        assert t._fetch_once() and t.current_offset == 3 and len(errors) == 1
+        check_invariant(t, 3)
+        assert list(t.v_data[1]) == [3.000001, 3.000002, 3.000003] and list(t.i_data[1]) == [1, 2, 3]
+        assert [r[-1] for r in csv_rows(t)] == (["25.00", "26.00", ""] if short else [""] * 3)
+        if short:
+            assert list(t.temp_data)[:2] == [25, 26] and "落後" in errors[0]
+        assert all(math.isnan(x) for x in list(t.temp_data)[2 if short else 0:])
+        assert t._needs_resync == (not short)
+        inst.calls.clear()
+        assert not t._fetch_once() and not recovered
+        assert (inst.calls[0] == "resync") == (not short)
+
+    inst = _LogInst()
+    inst.replies["TEMP"] = TimeoutError("溫度逾時")
+    t = make_thread(inst, [1])
+    warnings, recovered = [], []
+    t.error_signal.connect(lambda _: warnings.append(t.current_offset))
+    t.recovered_signal.connect(lambda: recovered.append(t.current_offset))
+    for n in range(1, 253):
+        if n == 251:
+            inst.replies["TEMP"] = "25.25"
+        inst.points.update(VOLT=n, CURR=n, TEMP=n)
+        assert t._fetch_once()
+    check_invariant(t, 252)
+    assert warnings == [1, 100, 200] and recovered == [251], (warnings, recovered)
+    assert inst.calls.count("resync") == 250 and t._temp_error_streak == 0
+
+    # (11) 每次重建都成功，但查詢仍持續失敗，須受原本的連續錯誤上限約束。
+    inst = _LogInst()
+    inst.replies["VOLT"] = TimeoutError()
+    t = make_thread(inst, [1])
+    fatals = []
+    t.fatal_signal.connect(fatals.append)
+    with patch.object(t._stop_event, "wait", return_value=False):
+        t.run()
+    assert t._error_streak == MAX_ERROR_STREAK and len(fatals) == 1
+    assert inst.calls.count("resync") == MAX_ERROR_STREAK - 1 and not csv_rows(t)
+
+    # (12) 用虛擬時鐘跑真正的 run 迴圈，重建連線不消耗一般查詢的連續失敗額度。
+    for outage in (60, 610, "序號不符"):
+        inst = _LogInst(12)
+        inst.replies["VOLT"] = TimeoutError()
+        t = make_thread(inst, [1], expected_total_points=12)
+        fatals, recovered, attempts = [], [], []
+        t.fatal_signal.connect(fatals.append)
+        t.recovered_signal.connect(lambda: recovered.append(t.current_offset))
+        now = 0
+        original_resync = inst.resync
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            assert now < 700, "重同步未依時限停止"
+
+        def reconnect():
+            attempts.append(now)
+            if outage == "序號不符":
+                raise _IdentityMismatch(outage)
+            if now - attempts[0] < outage:
+                raise OSError("斷線")
+            inst.replies.clear()
+            original_resync()
+
+        with patch.object(time, "monotonic", lambda: now), patch.object(t._stop_event, "wait", advance), \
+                patch.object(inst, "resync", reconnect):
+            t.run()
+        elapsed = [a - attempts[0] for a in attempts]
+        if outage == 60:
+            assert elapsed == list(range(0, 61, 10)) and recovered == [12] and not fatals
+            check_invariant(t, 12)
+            assert [float(row[0]) for row in csv_rows(t)] == list(range(5, 61, 5))
+        else:
+            assert t._fatal_error and len(fatals) == 1 and not recovered and t._error_streak == 1
+            assert t._needs_resync and t.current_offset == 0 and not csv_rows(t)
+            if outage == "序號不符":
+                assert elapsed == [0] and "序號不符" in fatals[0]
+            else:
+                assert elapsed == list(range(0, 601, 10)) and "600" in fatals[0]
 
     print("_selftest_fetch_alignment 全部通過")
 
