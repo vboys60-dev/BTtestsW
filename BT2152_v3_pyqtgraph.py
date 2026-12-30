@@ -2768,7 +2768,7 @@ def _selftest_contract():
     assert sim.query("*IDN?") == sim.idn == "Keysight Technologies,BT2152B,MOCK000001,A.01.51-60-04-10"
     assert sim.query("SYST:LIC:CAT?") == "032"
     with check.assertRaises(ValueError):
-        sim.query("STAT:OPER:CONDiton?")
+        sim.query("STAT:OPER:UNKNOWN?")
     with patch.object(time, "time", return_value=10.0) as clock:
         sim.write("INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:8,10)")
         assert _is_measuring(sim)
