@@ -26,16 +26,16 @@ Keysight BT2152A/B 電池阻抗/漏電流測試儀控制程式（PyQt5 + pyvisa�
 
 > **Phase 0 架構更新（以下新行為均未經真機驗證）**：
 
-- **唯一真機 session 包裝 `VisaLink`**（未經真機驗證）：`BT2152App.inst` 與 `FetchThread` 共用同一個 `VisaLink` 實例，避免任一方重建連線後另一方持有失效 handle。逾時或斷線時呼叫 `resync()` 關閉舊 session、重開新 session、以 `*IDN?` 確認同步並核對序號（`_idn_serial()`）；序號不符拋 `_IdentityMismatch` 且不對新機送任何寫入指令；重建後設 `rebuilt=True` 使導線校準失效，並以 `_drain_errors()` 讀空錯誤佇列。**嚴禁呼叫 `raw.clear()`**（手冊 L1682–1693：Device Clear 會中止進行中的量測）與 `*CLS`（僅清介面佇列、會抹掉診斷證據）。`MockInstrument` 提供同介面（`is_sim=True`、`address="模擬"`、`idn`、`rebuilt`、`resync()`），全檔以 `inst.is_sim` 判斷模擬模式。
+- **唯一真機 session 包裝 `VisaLink`**（未經真機驗證）：`BT2152App.inst` 與 `FetchThread` 共用同一個 `VisaLink` 實例，避免任一方重建連線後另一方持有失效 handle。`query()` 拋任何例外即設實例旗標 `suspect=True` 並原樣重拋（後續查詢、寫入或關閉皆不清，僅於 `_open()` 通過 `*IDN?` 與序號核對並指派新 session 後清除；開啟失敗保留，重建後讀錯佇列逾時仍會再標）。逾時或斷線時呼叫 `resync()` 關閉舊 session、重開新 session、以 `*IDN?` 確認同步並核對序號（`_idn_serial()`）；序號不符拋 `_IdentityMismatch` 且不對新機送任何寫入指令；重建後設 `rebuilt=True` 使導線校準失效，並以 `_drain_errors()` 讀空錯誤佇列。**嚴禁呼叫 `raw.clear()`**（手冊 L1682–1693：Device Clear 會中止進行中的量測）與 `*CLS`（僅清介面佇列、會抹掉診斷證據）。`MockInstrument` 提供同介面（`is_sim=True`、`address="模擬"`、`idn`、`rebuilt`、`suspect`、`resync()` 同步清 `suspect`），全檔以 `inst.is_sim` 判斷模擬模式。
 - **共用 SCPI 守門 helper**（未經真機驗證）：`_drain_errors()`（上限 64 筆，涵蓋 20 筆介面佇列＋全域佇列，寫入日誌）、`_is_measuring()`（`STAT:OPER:COND?` bit 4）、`_wait_not_measuring()`、`_ensure_idle()`（所有 `INIT`/`CAL` 前呼叫，儀器忙碌時拋 `_StartRejected`，不自動中止非本程式啟動的測試）。
 - **單一按鈕／狀態列推導 `_refresh_controls()` 與 `_refresh_status()`**（未經真機驗證）：
   - `btn_detect`、`btn_cal`、`btn_start`、`btn_stop`、`btn_search`、`chk_sim_mode`、`io_addr_input` 七個元件的啟用狀態僅由 `_refresh_controls()` 依 `_closing`、`_io_busy`、`_worker`、`_test_active`、`_inst_unconfirmed`、`_target_dirty`、`_cal_ok()`（`_cal_valid and inst is not None and not inst.rebuilt`）與 `active_channels` 統一推導。
   - `lbl_conn_status` 僅由 `_refresh_status()` 依固定優先序推導（`_closing` > `_inst_unconfirmed` > `_fetch_dead` > `_data_gap` > `_io_busy` > `_target_dirty` > 未連線 > 匹配中 > 測試記錄中 > 已連線）。
   - 新增常駐識別標籤 `lbl_identity`，直接取自 `self.inst`（`真機｜位址｜型號 SN 序號`／`模擬｜…`／`未連線`），不取自輸入框。連線後變更模式或位址即觸發 `_on_target_changed()` 設 `_target_dirty=True` 並撤銷校準，改回原值亦不自動恢復。
 - **關窗狀態機 `closeEvent()` → `_continue_close()`**（未經真機驗證）：非同步關窗，由 `closeEvent`、`_on_io_done`、`_on_worker_done` 共同推進；不留無參數阻塞 `wait()`。
-  - 設 `_closing=True` 並啟動 30 秒 `_close_timer`（`_on_close_timeout` 處理無法取消的 `_worker`，如 VISA 搜尋，逾時後恢復可操作）。
+  - 設 `_closing=True` 並啟動 30 秒 `_close_timer`（`_on_close_timeout` 處理尚未結束的 `_worker`，如 VISA 搜尋或逾時未退出的輪詢執行緒；逾時只取消關窗，worker 未退前仍鎖住入口，回收後非量測作業恢復可操作，已送出 `INIT`/`CAL` 者保留中斷權待手動中斷或再次確認關窗）。
   - 閒置關窗直接 `_finish_close()`（`inst.close()`＋`_force_close=True`），**不送 `ABORt`**。
-  - OCV／校準中關窗：確認後停止 `_PollingThread`，僅於已送出 `INIT`/`CAL`（`worker.issued` 為真）時於 `_on_worker_done` 設 `_test_active=True` 再走 `stop_test()` 送 `ABORt` 確認停機；守門階段關窗不送 `ABORt`。
+  - OCV／校準中關窗：確認後停止 `_PollingThread`，僅於已送出 `INIT`/`CAL`（`worker.issued` 為真）且已取消時於 `_on_worker_done` 設 `_test_active=True`——正常關窗由 `_continue_close()` 自動走 `stop_test()` 送 `ABORt` 確認停機，若 30 秒逾時已取消關窗則留待手動中斷（不自動送 `ABORt`）；守門階段或送出前取消關窗不送 `ABORt`。
   - 測試中關窗：走 `stop_test(on_done=_on_close_stopped)`。
   - `_inst_unconfirmed` 時顯示三選一對話框（重試中斷／強制關閉／取消）；重試中斷以 `stop_test(manual=False, allow_rebuild=True, on_done=_on_close_stopped)` 執行（不補抓資料，先 `resync()` 核對序號再 `ABORt`）。
 - **Thread**：
@@ -43,7 +43,7 @@ Keysight BT2152A/B 電池阻抗/漏電流測試儀控制程式（PyQt5 + pyvisa�
   - `FetchThread`（未經真機驗證）：輪詢間隔見 `_poll_sleep_seconds`；所有查詢經 `_query()`，任一例外設 `_needs_resync=True`，下一輪（含停止補抓）先 `inst.resync()` 再以原 `current_offset` 重讀；支援只勾電壓／只勾電流／雙勾取小值；點數倒退拋例外；數值範圍檢查（`|V|<=6V`、`|I|<=15mA`、`T in [-100,200]`），首次超範圍整批拒收重同步，重同步後同 offset 仍超範圍則該點寫 NaN 並警告；溫度短批補 NaN、多筆整批作廢並重同步、查詢例外不中斷電壓電流提交；重同步失敗每 10 秒重試、連續 600 秒才 fatal，`_IdentityMismatch` 立即 fatal；恢復正常後發 `recovered_signal`；CSV 電壓改 `.6f`。
   - `_IoTask`（`_run_io` 背景執行連線／`INIT`／停止）與 `ResourceSearchThread`（與 OCV／校準共用 `self._worker` 與 `_on_worker_done` 回收，未經真機驗證）。
 - **主視窗** `BT2152App`：`setup_ui()` 建 UI（表格設 `NoEditTriggers` 不影響勾選與雙擊改色），`update_plot()` 是繪圖核心（結構性重建 vs 增量 setData 兩條路徑）。
-- **啟停與計時**（未經真機驗證）：`start_test()` 先開 CSV 並寫表頭成功才設 `_test_active=True` 與送 `INIT:TEST:MATC`，失敗不動舊圖表與標記線、不送 `ABORt`；`INIT` 回 `-213` 或非量測錯誤僅本機清理；總紀錄時間由收到第一筆資料起算（匹配期間顯示「匹配中 mm:ss」，超 900 秒警告不自停）；`stop_test(manual, on_done, allow_rebuild)` 補抓總時限 30 秒，`on_done(stopped, data_ok)` 區分「測試完成」與「儀器已停止但資料可能不完整」；擷取 fatal 後保留計時期限但不自動 `ABORt`。
+- **啟停與計時**（未經真機驗證）：`start_test()` 先開 CSV 並寫表頭成功才設 `_test_active=True` 與送 `INIT:TEST:MATC`，失敗不動舊圖表與標記線、不送 `ABORt`；`INIT` 回 `-213` 或非量測錯誤僅本機清理；總紀錄時間由收到第一筆資料起算（匹配期間顯示「匹配中 mm:ss」，超 900 秒警告不自停）；`stop_test(manual, on_done, allow_rebuild)` 補抓總時限 30 秒，普通停止（`allow_rebuild=False`）於 `_abort_inst` 先送 `ABORt`，若 `inst.suspect` 或 `fetch_thread._needs_resync` 任一為真則先 `inst.resync()`（清兩旗）再確認 Measuring 歸零並讀錯，`on_done(stopped, data_ok)` 區分「測試完成」與「儀器已停止但資料可能不完整」；擷取 fatal 後保留計時期限但不自動 `ABORt`。
 - `self.data_lock` 保護 `time_data/v_data/i_data/temp_data`（`deque(maxlen=1000)`）跨執行緒存取。
 - 圖A(電壓/電流) 與圖B(溫度) X軸用 `sigRangeChangedManually` 手動同步，不用 `setXLink()`（兩圖繪圖區寬度不同，幾何換算會跑掉）。
 
@@ -100,9 +100,9 @@ QT_QPA_PLATFORM=offscreen /opt/anaconda3/bin/python3 BT2152_v3_pyqtgraph.py --se
 |---|---|---|
 | 1 | `_selftest_wire_res` | 導線電阻驗值（筆數、科學記號、sentinel、0.001–5Ω 邊界）、`CONF:INS:CURR` 出錯不送 `CAL`、驗值失敗附 `SYST:ERR?`、SAVE 前後錯誤處理 |
 | 2 | `_selftest_wait_available` | `_PollingThread` settle/輪詢/取消、指令被拒每 5 秒讀錯快速失敗（<10s）、OCV 授權 4/16/32 通道與 4.3V 上限/sentinel 排除、儀器忙碌時不送 `INIT`/`CAL` |
-| 3 | `_selftest_contract` | `VisaLink` 共用與 `resync()` 序號核對（0 次 `clear()`）、`_drain_errors`、`_ensure_idle`、`MockInstrument`（含未知查詢拋 `ValueError`）、`_refresh_controls` 完整真值表 |
-| 4 | `_selftest_start_stop` | CSV 失敗不動圖表且 0 次 `ABORt`、`-213`/`-221`/`-222` 處理、殘留錯誤不送 `*CLS`、`ABORt` 後 Measuring 未歸零鎖定、重試序號不符鎖定、匹配延遲不計入總時長、補抓逾時/關檔失敗不顯示「測試完成」、fatal 期限提示一次、恢復後狀態列回綠 |
-| 5 | `_selftest_lifecycle` | 連線/OCV/校準回呼與關窗狀態機（閒置關窗 0 次 `ABORt`、測試/OCV/校準中關窗、關窗期間五入口封鎖、INIT 期間關窗、未確認三選一與重試不補抓、搜尋逾時 30 秒恢復、變更目標使校準失效、搜尋位址不變保留校準） |
+| 3 | `_selftest_contract` | `VisaLink` 共用、`suspect` 旗標生命週期（查詢例外設旗與原樣重拋、黏著、失敗重開保留、成功重開清除、讀錯逾時再標）與 `resync()` 序號核對（0 次 `clear()`）、`_drain_errors`、`_ensure_idle`、`MockInstrument`（含未知查詢拋 `ValueError` 與 `suspect`）、`_refresh_controls` 完整真值表 |
+| 4 | `_selftest_start_stop` | CSV 失敗不動圖表且 0 次 `ABORt`、`-213`/`-221`/`-222` 處理、殘留錯誤不送 `*CLS`、`ABORt` 後 Measuring 未歸零鎖定、普通停止 `inst.suspect`／`fetch_thread._needs_resync` 重同步順序（含無 `fetch_thread` 單獨 `suspect` 確認停機、重建失敗不查 `STAT`、乾淨 session 零重建）、重試序號不符鎖定、匹配延遲不計入總時長、補抓逾時/關檔失敗不顯示「測試完成」、fatal 期限提示一次、恢復後狀態列回綠 |
+| 5 | `_selftest_lifecycle` | 連線/OCV/校準回呼與關窗狀態機（閒置關窗 0 次 `ABORt`、測試/OCV/校準中關窗、OCV/校準他機忙碌守門與空閒送出前取消、已送出 `INIT`/`CAL` 關窗逾時後保留中斷權與手動中斷解鎖、關窗期間五入口封鎖、INIT 期間關窗、未確認三選一與重試不補抓、搜尋逾時 30 秒恢復、變更目標使校準失效、搜尋位址不變保留校準） |
 | 6 | `_selftest_markers` | 標記線顏色取未使用色避免碰撞（釘 A/B 刪 A 再釘 C）、NaN 顯示 `N/A` 且不含 `nan` |
 | 7 | `_selftest_fetch_alignment` | `FetchThread` 陣列對齊不變式（`len(time_data) == len(v_data[ch]) == len(i_data[ch]) == len(temp_data)`）、逾時隔離與遲到回應 `resync()` 重讀、只勾電流/雙勾取小值、點數倒退、數值範圍驗證與持續超範圍單點 NaN、溫度短批/多筆/逾時與錯誤節流（第 1 次與每 100 次）、斷線 60 秒追平與 600 秒 fatal、序號不符立即 fatal、`recovered_signal`、CSV 電壓 `.6f` |
 

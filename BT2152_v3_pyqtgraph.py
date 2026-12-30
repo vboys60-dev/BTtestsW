@@ -435,11 +435,13 @@ def _idn_serial(idn):
 class VisaLink:
     """GUI 與擷取執行緒共用同一個物件，重新同步只替換內部 session。"""
     is_sim = False
+    suspect = False
 
     def __init__(self, rm, address):
         self.rm, self.address = rm, address
         self.idn = ""
         self.rebuilt = False
+        self.suspect = False
         self._raw = None
         self._open()
 
@@ -466,6 +468,7 @@ class VisaLink:
                 log.exception("關閉未通過識別的 VISA session 失敗")
             raise
         self._raw, self.idn = raw, idn
+        self.suspect = False
 
     def resync(self):
         """用 *IDN? 確認新 session 同步；Device Clear 會中止量測，禁止使用。"""
@@ -482,7 +485,11 @@ class VisaLink:
     def query(self, cmd):
         if self._raw is None:
             raise OSError("儀器連線已關閉")
-        return self._raw.query(cmd)
+        try:
+            return self._raw.query(cmd)
+        except Exception:
+            self.suspect = True
+            raise
 
     def close(self):
         raw, self._raw = self._raw, None
@@ -856,11 +863,13 @@ class MockInstrument:
     """
 
     is_sim = True
+    suspect = False
     address = "模擬"
     idn = "Keysight Technologies,BT2152B,MOCK000001,A.01.51-60-04-10"
 
     def __init__(self):
         self.rebuilt = False
+        self.suspect = False
         self.match_delay_s = 0.0
         self._errors = deque()
         self.timeout = 10000
@@ -942,6 +951,7 @@ class MockInstrument:
 
     def resync(self):
         self.rebuilt = True
+        self.suspect = False
 
     def close(self):
         pass
@@ -1610,7 +1620,7 @@ class BT2152App(QMainWindow):
         worker, self._worker = self._worker, None
         if worker is not None and not worker.wait(2000):
             log.warning("背景執行緒結束後 2 秒仍未回收：%s", type(worker).__name__)
-        if self._closing and isinstance(worker, _PollingThread) and worker._cancelled and worker.issued:
+        if isinstance(worker, _PollingThread) and worker._cancelled and worker.issued:
             self._test_active = True
         self._refresh_controls()
         self._refresh_status()
@@ -2609,9 +2619,10 @@ class BT2152App(QMainWindow):
             if ft is not None:
                 ft._needs_resync = False
         inst.write("ABORt")
-        if not allow_rebuild and ft is not None and ft._needs_resync:
+        if not allow_rebuild and (inst.suspect or (ft is not None and ft._needs_resync)):
             inst.resync()
-            ft._needs_resync = False
+            if ft is not None:
+                ft._needs_resync = False
         if not _wait_not_measuring(inst, 5):
             raise TimeoutError("ABORt 後 5 秒儀器仍在量測。")
         return _read_instrument_errors(inst)
@@ -2730,6 +2741,7 @@ def _selftest_contract():
         link.write("ABORt")
     with check.assertRaisesRegex(OSError, "儀器連線已關閉"):
         link.query("*IDN?")
+    assert not link.suspect
     with check.assertRaises(RuntimeError):
         link.resync()
     assert invalid.query.call_count == 3
@@ -2740,6 +2752,48 @@ def _selftest_contract():
         raw.close.assert_called_once_with()
         raw.write.assert_not_called()
         raw.clear.assert_not_called()
+
+    # VisaLink.suspect 生命週期：查詢例外設旗標並原樣重拋、黏著、失敗重開保留、成功重開清除、讀錯逾時再標、clear 零次。
+    s_rm = Mock()
+    s1, s_wrong, s_tmo, s_ok, s_drain = s_sessions = [Mock() for _ in range(5)]
+    s_rm.open_resource.side_effect = s_sessions
+    avai_err = TimeoutError("AVAI timeout")
+    s1.query.side_effect = [idn, avai_err, no_error]
+    s_wrong.query.return_value = idn.replace("ABC123", "OTHER")
+    s_tmo.query.side_effect = TimeoutError("IDN timeout")
+    s_ok.query.side_effect = [idn, no_error]
+    s_drain.query.side_effect = [idn, TimeoutError("drain timeout")]
+    slink = VisaLink(s_rm, "suspect-addr")
+    assert not slink.suspect and not VisaLink.suspect
+    try:
+        slink.query("SENS:OCV:AVAI?")
+    except TimeoutError as exc:
+        assert exc is avai_err
+    else:
+        raise AssertionError("AVAI? 例外未原樣重拋")
+    assert slink.suspect and not VisaLink.suspect
+    assert slink.query("SYST:ERR?") == no_error and slink.suspect
+    slink.write("ABORt")
+    assert slink.suspect
+    slink.close()
+    assert slink.suspect
+    with check.assertRaises(_IdentityMismatch):
+        slink.resync()
+    assert slink.suspect
+    with check.assertRaises(TimeoutError):
+        slink.resync()
+    assert slink.suspect
+    slink.resync()
+    assert not slink.suspect and not VisaLink.suspect
+    with check.assertRaises(TimeoutError):
+        slink.resync()
+    assert slink.suspect
+    slink.close()
+    for raw in s_sessions:
+        raw.close.assert_called_once_with()
+        raw.clear.assert_not_called()
+    for raw in (s_wrong, s_tmo, s_ok, s_drain):
+        raw.write.assert_not_called()
 
     inst = Mock()
     inst.query.side_effect = [no_error] + [error] * 25 + [no_error]
@@ -2780,11 +2834,12 @@ def _selftest_contract():
     inst.write.assert_not_called()
 
     sim = MockInstrument()
-    assert sim.is_sim and sim.address == "模擬" and not sim.rebuilt
+    assert sim.is_sim and sim.address == "模擬" and not sim.rebuilt and not sim.suspect and not MockInstrument.suspect
     assert sim.query("*IDN?") == sim.idn == "Keysight Technologies,BT2152B,MOCK000001,A.01.51-60-04-10"
     assert sim.query("SYST:LIC:CAT?") == "032"
     with check.assertRaises(ValueError):
         sim.query("STAT:OPER:UNKNOWN?")
+    assert not sim.suspect
     with patch.object(time, "time", return_value=10.0) as clock:
         sim.write("INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:8,10)")
         assert _is_measuring(sim)
@@ -2809,8 +2864,10 @@ def _selftest_contract():
         assert sim.query("FETC:CURR:LOG:POIN?") == sim.query("FETC:VOLT:LOG:POIN?") != "0"
         sim.write("ABORt")
         assert not _is_measuring(sim)
+    sim.suspect = True
+    assert sim.suspect and not MockInstrument.suspect
     sim.resync()
-    assert sim.rebuilt
+    assert sim.rebuilt and not sim.suspect
 
     gui = _mock_gui(inst=sim, active_channels=[1])
     controls = (gui.btn_detect, gui.btn_cal, gui.btn_start, gui.btn_stop,
@@ -3246,19 +3303,22 @@ def _selftest_start_stop():
         assert writes(gui)[1:] == ["ABORt"]
 
         # 補抓或擷取逾時後 _needs_resync=True 時，_abort_inst(allow_rebuild=False) 須先 resync 再確認 Measuring。
-        gui = make_gui()
-        gui.start_test()
-        ft = gui.fetch_thread
-        ft._fatal_error = True
-        ft._needs_resync = True
-        seq = []
-        orig_write, orig_query = gui.inst.write, gui.inst.query
-        gui.inst.write = Mock(side_effect=lambda cmd: (seq.append(("W", cmd)), orig_write(cmd))[-1])
-        gui.inst.query = lambda cmd: (seq.append(("Q", cmd)), orig_query(cmd))[-1]
-        gui.inst.resync = Mock(side_effect=lambda: seq.append(("R", "resync")))
-        gui.stop_test()
-        assert not ft._needs_resync and not gui._inst_unconfirmed
-        assert seq.index(("W", "ABORt")) < seq.index(("R", "resync")) < seq.index(("Q", "STAT:OPER:COND?")), seq
+        for ft_flag, inst_flag in ((True, False), (True, True)):
+            gui = make_gui()
+            gui.start_test()
+            ft = gui.fetch_thread
+            ft._fatal_error = True
+            ft._needs_resync = ft_flag
+            gui.inst.suspect = inst_flag
+            seq = []
+            orig_write, orig_query, orig_resync = gui.inst.write, gui.inst.query, gui.inst.resync
+            gui.inst.write = Mock(side_effect=lambda cmd: (seq.append(("W", cmd)), orig_write(cmd))[-1])
+            gui.inst.query = lambda cmd: (seq.append(("Q", cmd)), orig_query(cmd))[-1]
+            gui.inst.resync = Mock(side_effect=lambda: (seq.append(("R", "resync")), orig_resync())[-1])
+            gui.stop_test()
+            assert not ft._needs_resync and not gui.inst.suspect and not gui._inst_unconfirmed
+            assert gui.inst.resync.call_count == 1
+            assert seq.index(("W", "ABORt")) < seq.index(("R", "resync")) < seq.index(("Q", "STAT:OPER:COND?")), seq
         gui = make_gui()
         gui.start_test()
         ft = gui.fetch_thread
@@ -3267,6 +3327,54 @@ def _selftest_start_stop():
         gui.inst.resync = Mock(side_effect=OSError("重同步失敗"))
         gui.stop_test()
         assert gui._inst_unconfirmed and gui._test_active
+
+        # 無 fetch_thread 時（如 OCV／校準中斷），inst.suspect 單獨為真須走 ABORt → resync → STAT；
+        # 重建失敗不可查 STAT 並維持未確認；乾淨 session 則零次重建。
+        gui = make_gui()
+        gui._test_active = True
+        gui.fetch_thread = None
+        gui.inst.suspect = True
+        seq = []
+        orig_write, orig_query, orig_resync = gui.inst.write, gui.inst.query, gui.inst.resync
+        gui.inst.write = Mock(side_effect=lambda cmd: (seq.append(("W", cmd)), orig_write(cmd))[-1])
+        gui.inst.query = lambda cmd: (seq.append(("Q", cmd)), orig_query(cmd))[-1]
+        gui.inst.resync = Mock(side_effect=lambda: (seq.append(("R", "resync")), orig_resync())[-1])
+        gui.stop_test()
+        assert not gui.inst.suspect and not gui._inst_unconfirmed and not gui._test_active
+        assert gui.inst.resync.call_count == 1
+        assert seq.index(("W", "ABORt")) < seq.index(("R", "resync")) < seq.index(("Q", "STAT:OPER:COND?")), seq
+
+        gui = make_gui()
+        gui._test_active = True
+        gui.fetch_thread = None
+        gui.inst.suspect = True
+        seq = []
+        orig_write, orig_query = gui.inst.write, gui.inst.query
+        gui.inst.write = Mock(side_effect=lambda cmd: (seq.append(("W", cmd)), orig_write(cmd))[-1])
+        gui.inst.query = lambda cmd: (seq.append(("Q", cmd)), orig_query(cmd))[-1]
+
+        def fail_resync():
+            seq.append(("R", "resync"))
+            raise OSError("重同步失敗")
+
+        gui.inst.resync = Mock(side_effect=fail_resync)
+        gui.stop_test()
+        assert gui._inst_unconfirmed and gui._test_active and gui.inst.suspect
+        assert ("W", "ABORt") in seq and ("R", "resync") in seq
+        assert not any(k == "Q" and cmd == "STAT:OPER:COND?" for k, cmd in seq), seq
+
+        for with_ft in (False, True):
+            gui = make_gui()
+            if with_ft:
+                gui.start_test()
+                gui.fetch_thread._fetch_once = Mock(return_value=False)
+            else:
+                gui._test_active = True
+                gui.fetch_thread = None
+            gui.inst.resync = Mock()
+            gui.stop_test()
+            gui.inst.resync.assert_not_called()
+            assert not gui._inst_unconfirmed and not gui._test_active
 
         # fatal 前有／無資料皆保留期限；拒絕中斷後，期限只問一次。
         for offset in (0, 4):
@@ -3532,21 +3640,138 @@ def _selftest_lifecycle_gui():
             assert sent.count("ABORt") == 1 and not thread.isRunning()
             assert app._worker is None and not app._io_busy
 
+        # 他機忙碌守門：不送 ABORt、不詢問、不觸發 _abort_inst。
         for kind in ("OCV", "校準"):
             app = ready_app(cal=False)
-            with patch(f"{__name__}._is_measuring", return_value=True):
-                if kind == "OCV":
-                    app.start_ocv()
-                    pump(lambda: app._worker is not None, 10, "OCV 守門執行緒")
+            app._ask_close_choice = Mock(return_value="cancel")
+            sent.clear()
+            try:
+                with (patch(f"{__name__}._is_measuring", return_value=True),
+                      patch.object(app, "_abort_inst", side_effect=OSError("非預期中斷")) as abort_mock):
+                    if kind == "OCV":
+                        app.start_ocv()
+                        pump(lambda: app._worker is not None, 10, "OCV 守門執行緒")
+                    else:
+                        app.start_in_situ()
+                    thread = app._worker
+                    assert isinstance(thread, _PollingThread) and not thread.issued
+                    assert app.close() is False and app._closing
+                    pump(lambda: app._force_close or app._ask_close_choice.called, 15, f"{kind} 守門中關窗")
+                app._ask_close_choice.assert_not_called()
+                abort_mock.assert_not_called()
+                assert app._force_close and not app.isVisible()
+                assert sent == [] and not thread.isRunning()
+                assert app._worker is None and not app._io_busy
+            finally:
+                if app._worker is not None or app._io_busy:
+                    pump(lambda: app._worker is None and not app._io_busy, 5, f"{kind} 守門清理")
+                if not app._force_close:
+                    finish(app)
+
+        # 空閒、送出前取消：OCV 卡在 SYST:LIC:CAT?、校準卡在守門 STAT:OPER:COND?、校準 CONF 後 SYST:ERR?。
+        for phase in ("ocv_lic", "cal_gate", "cal_conf"):
+            app = ready_app(cal=False)
+            app._ask_close_choice = Mock(return_value="cancel")
+            sent.clear()
+            entered, release = threading.Event(), threading.Event()
+            orig_q = app.inst.query
+            paused = [False]
+
+            def gated_query(cmd, _phase=phase, _orig=orig_q, _entered=entered, _release=release, _paused=paused):
+                hit = ((_phase == "ocv_lic" and cmd == "SYST:LIC:CAT?")
+                       or (_phase == "cal_gate" and cmd == "STAT:OPER:COND?")
+                       or (_phase == "cal_conf" and cmd == "SYST:ERR?"
+                           and any(c.startswith("CONF:INS:CURR") for c in sent)))
+                if hit and not _paused[0]:
+                    _paused[0] = True
+                    _entered.set()
+                    _release.wait(10)
+                return _orig(cmd)
+
+            app.inst.query = gated_query
+            try:
+                if phase == "ocv_lic":
+                    app._launch_ocv(3.0)
                 else:
                     app.start_in_situ()
                 thread = app._worker
-                assert isinstance(thread, _PollingThread) and not thread.issued
-                sent.clear()
+                assert isinstance(thread, _PollingThread)
+                pump(entered.is_set, 10, f"送出前取消 {phase} 進入")
                 assert app.close() is False and app._closing
-                pump(lambda: app._force_close, 15, f"{kind} 守門中關窗")
-                assert sent.count("ABORt") == 0 and not thread.isRunning()
+                release.set()
+                pump(lambda: app._force_close or app._ask_close_choice.called, 15, f"送出前取消 {phase} 關窗")
+                app._ask_close_choice.assert_not_called()
+                assert app._force_close and not app.isVisible()
+                assert not thread.issued and not thread.isRunning()
                 assert app._worker is None and not app._io_busy
+                if phase == "cal_conf":
+                    assert len(sent) == 1 and sent[0].startswith("CONF:INS:CURR"), sent
+                else:
+                    assert sent == [], sent
+            finally:
+                release.set()
+                if app._worker is not None or app._io_busy:
+                    pump(lambda: app._worker is None and not app._io_busy, 5, f"送出前取消 {phase} 清理")
+                if not app._force_close:
+                    finish(app)
+
+        # R1：已送出 INIT／CAL 後關窗逾時，回收後保留中斷權且零自動 ABORt，手動中斷恰一次並解鎖。
+        for kind in ("OCV", "校準"):
+            app = ready_app(cal=False)
+            sent.clear()
+            entered, release = threading.Event(), threading.Event()
+            avai_cmd = "SENS:OCV:AVAI?" if kind == "OCV" else "SENS:WIRE:RES:AVAI?"
+            orig_q = app.inst.query
+            paused = [False]
+
+            def hold_avai(cmd, _avai=avai_cmd, _orig=orig_q, _entered=entered, _release=release, _paused=paused):
+                if cmd == _avai and not _paused[0]:
+                    _paused[0] = True
+                    _entered.set()
+                    _release.wait(10)
+                return _orig(cmd)
+
+            app.inst.query = hold_avai
+            try:
+                if kind == "OCV":
+                    app._launch_ocv(3.0)
+                else:
+                    app.start_in_situ()
+                thread = app._worker
+                assert isinstance(thread, _PollingThread)
+                pump(entered.is_set, 10, f"{kind} R1 進入 AVAI?")
+                assert thread.issued
+                sent.clear()
+                app.CLOSE_TIMEOUT_MS = 300
+                shown.clear()
+                assert app.close() is False and app._closing and app._close_timer.isActive()
+                pump(lambda: not app._closing, 5, f"{kind} R1 關窗逾時")
+                assert app._worker is thread and thread.isRunning()
+                assert not app._force_close and app.isVisible() and shown[-1][0] == "information"
+                assert not app.btn_stop.isEnabled() and not app.btn_detect.isEnabled() and sent == []
+                release.set()
+                pump(lambda: app._worker is None, 10, f"{kind} R1 回收 worker")
+                assert not app._closing and not app._force_close and app.isVisible()
+                assert app._test_active and not app._inst_unconfirmed and not app._io_busy
+                assert app.btn_stop.isEnabled()
+                assert not app.btn_detect.isEnabled() and not app.btn_cal.isEnabled()
+                assert not app.btn_start.isEnabled() and not app.btn_search.isEnabled()
+                assert not app.chk_sim_mode.isEnabled() and not app.io_addr_input.isEnabled()
+                assert sent == [], sent
+                app.btn_stop.click()
+                assert app._io_busy
+                pump(lambda: not app._io_busy, 10, f"{kind} R1 手動中斷")
+                assert sent == ["ABORt"], sent
+                assert not app._test_active and not app._inst_unconfirmed
+                assert app.btn_detect.isEnabled() and not app.btn_stop.isEnabled()
+                if kind == "校準":
+                    assert app.btn_cal.isEnabled()
+            finally:
+                release.set()
+                if app._worker is not None or app._io_busy:
+                    pump(lambda: app._worker is None and not app._io_busy, 5, f"{kind} R1 清理")
+                if not app._force_close:
+                    finish(app)
 
         # (7) 測試中關窗：停止一次、所有執行緒結束；INIT 進行中關窗也會停止剛啟動的測試。
         for during_init in (False, True):
