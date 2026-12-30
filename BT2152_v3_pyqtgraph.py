@@ -1595,27 +1595,102 @@ class BT2152App(QMainWindow):
         self._refresh_status()
         self._continue_close()
 
+    CLOSE_TIMEOUT_MS = 30000  # 關窗等待背景作業的上限；逾時只處理無法取消的 _worker
+
     def _on_worker_done(self):
-        self._worker.wait(2000)
-        self._worker = None
+        worker, self._worker = self._worker, None
+        if worker is not None and not worker.wait(2000):
+            log.warning("背景執行緒結束後 2 秒仍未回收：%s", type(worker).__name__)
         self._refresh_controls()
         self._refresh_status()
         self._continue_close()
 
     def _continue_close(self):
-        if not self._closing:
+        """關窗狀態機：由 closeEvent、_on_io_done、_on_worker_done 呼叫，每次都重新判斷目前狀態。"""
+        if not self._closing or self._force_close:
             return
+        if self._io_busy or self._worker is not None:
+            return  # 作業完成時會再進來
+        if self._inst_unconfirmed:
+            self._ask_close_unconfirmed()
+        elif self._test_active:
+            self.stop_test(on_done=self._on_close_stopped)
+        else:
+            self._finish_close()
+
+    def _ask_close_unconfirmed(self):
+        """儀器狀態未確認時的三選一；對話框期間事件迴圈仍在跑，結束後重新檢查狀態。"""
+        choice = self._ask_close_choice()
+        if not self._closing or self._force_close:
+            return
+        if choice == "cancel":
+            self._closing = False
+            self._close_timer.stop()
+            self._refresh_controls()
+            self._refresh_status()
+            return
+        if self._io_busy or self._worker is not None:
+            return  # 對話框期間已有作業啟動，完成時 _continue_close 會再判斷
+        if choice == "retry":
+            # 非手動：不補抓資料；allow_rebuild 讓 _abort_inst 重建 session 並核對序號。
+            self.stop_test(manual=False, allow_rebuild=True, on_done=self._on_close_stopped)
+        else:
+            self._abandon_fetch_and_csv()
+            self._finish_close()
+
+    def _ask_close_choice(self):
+        """回傳 "retry"、"force" 或 "cancel"。"""
+        box = QMessageBox(QMessageBox.Warning, "儀器狀態未確認",
+                          "無法確認儀器已停止，儀器可能仍在量測。\n"
+                          "可重試中斷，或強制關閉（儀器不會被停止）。", parent=self)
+        retry = box.addButton("重試中斷", QMessageBox.AcceptRole)
+        force = box.addButton("強制關閉", QMessageBox.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec_()
+        clicked = box.clickedButton()
+        return "retry" if clicked is retry else "force" if clicked is force else "cancel"
+
+    def _abandon_fetch_and_csv(self):
+        """強制關閉：不再等儀器，只確保擷取執行緒與 CSV 已收掉。"""
+        ft = getattr(self, 'fetch_thread', None)
+        if ft is not None and ft.isRunning():
+            ft.stop()
+            if not ft.wait(3000):
+                log.error("強制關閉：擷取執行緒未在 3 秒內結束，強制終止")
+                ft.terminate()
+                ft.wait(1000)
+        self._close_csv_file(warn=False)
+
+    def _finish_close(self):
+        self._close_timer.stop()
+        inst = self.inst
+        if inst is not None:
+            try:
+                inst.close()
+            except Exception:
+                log.exception("關閉儀器連線失敗")
+        self._force_close = True
+        self.close()
 
     def _on_close_timeout(self):
-        if not self._closing:
+        # 只處理仍未結束的 _worker（主要是無法取消的 VISA 搜尋）；_io_busy 各有自己的時限。
+        if not self._closing or self._io_busy or self._worker is None:
             return
+        self._closing = False
+        self._refresh_controls()
+        self._refresh_status()
+        QMessageBox.information(self, "仍在等待背景作業", "背景作業尚未結束，已取消關閉；請稍後再試。")
 
     def _connect_blocking(self, want_sim, address):
         """背景執行緒：每輪 OCV 都關閉舊連線並建立新的 session。"""
         self._cal_valid = False
-        if self.inst is not None:
-            self.inst.close()
-            self.inst = None
+        old, self.inst = self.inst, None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                log.exception("關閉舊連線失敗")
         if not want_sim and self.rm is None:
             raise RuntimeError("VISA 資源管理員無法初始化，請確認 VISA 後端；仍可使用模擬模式。")
         self.inst = MockInstrument() if want_sim else VisaLink(self.rm, address)
@@ -1626,14 +1701,19 @@ class BT2152App(QMainWindow):
         if exc is not None:
             for row in range(32):
                 self.table.setItem(row, 1, QTableWidgetItem("X"))
-            QMessageBox.critical(self, "連線錯誤", str(exc))
+            log.error("連線失敗：%s", exc)
+            if not self._closing:
+                QMessageBox.critical(self, "連線錯誤", str(exc))
             return
-        if created:
-            self._inst_unconfirmed = False
-            self._target_dirty = False
+        self._target_dirty = False
+        if self._closing:
+            return  # 關窗中不啟動 OCV；_on_io_done 之後會呼叫 _continue_close
         self._launch_ocv(min_v)
 
     def search_instruments(self):
+        if (self._closing or self._io_busy or self._worker is not None
+                or self._test_active or self._inst_unconfirmed or self.rm is None):
+            return
         self.btn_search.setText("搜尋中...")
         t = ResourceSearchThread(self.rm)
         self._worker = t
@@ -1648,18 +1728,26 @@ class BT2152App(QMainWindow):
 
         if success:
             current_text = self.io_addr_input.currentText()
-            self.io_addr_input.clear()
-            if resources:
-                self.io_addr_input.addItems(resources)
-            if current_text:
-                idx = self.io_addr_input.findText(current_text)
-                if idx >= 0:
-                    self.io_addr_input.setCurrentIndex(idx)
-                else:
-                    self.io_addr_input.insertItem(0, current_text)
-                    self.io_addr_input.setCurrentIndex(0)
-            QMessageBox.information(self, "搜尋完成", msg)
-        else:
+            # 更新選單期間不可觸發 _on_target_changed；文字真的變了才算改位址。
+            self.io_addr_input.blockSignals(True)
+            try:
+                self.io_addr_input.clear()
+                if resources:
+                    self.io_addr_input.addItems(resources)
+                if current_text:
+                    idx = self.io_addr_input.findText(current_text)
+                    if idx >= 0:
+                        self.io_addr_input.setCurrentIndex(idx)
+                    else:
+                        self.io_addr_input.insertItem(0, current_text)
+                        self.io_addr_input.setCurrentIndex(0)
+            finally:
+                self.io_addr_input.blockSignals(False)
+            if self.io_addr_input.currentText() != current_text:
+                self._on_target_changed()
+            if not self._closing:
+                QMessageBox.information(self, "搜尋完成", msg)
+        elif not self._closing:
             QMessageBox.warning(self, "搜尋失敗", msg)
 
     def change_color(self, row, col):
@@ -1967,7 +2055,7 @@ class BT2152App(QMainWindow):
             self.table.setItem(row, 1, QTableWidgetItem("X"))
             self.table.setItem(row, 2, QTableWidgetItem("測量中.."))
             self.table.setItem(row, 3, QTableWidgetItem("NA"))
-            
+
         t = OcvThread(self.inst, min_v)
         self._worker = t
         t.finished_signal.connect(self.on_ocv_finished)
@@ -1984,9 +2072,16 @@ class BT2152App(QMainWindow):
                 # 授權通道數可能少於 32 (SYST:LIC:CATalog? 回 004~032)，回傳筆數會比 32 短
                 if row < len(valid_ocvs):
                     try:
-                        text = f"{float(valid_ocvs[row]):.3f}"
+                        v = float(valid_ocvs[row])
                     except (TypeError, ValueError):
                         text = "Error"
+                    else:
+                        if not math.isfinite(v) or v > SENTINEL_THRESHOLD:
+                            text = "NA"  # NaN／sentinel：儀器沒有有效讀值
+                        elif v > TEST_OVP_V:
+                            text = f"{v:.3f} >{TEST_OVP_V:g}V 排除"
+                        else:
+                            text = f"{v:.3f}"
                 else:
                     text = "NA"
                 self.table.setItem(row, 2, QTableWidgetItem(text))
@@ -1994,22 +2089,34 @@ class BT2152App(QMainWindow):
                     self.table.setItem(row, 1, QTableWidgetItem("V"))
                 else:
                     self.table.setItem(row, 1, QTableWidgetItem("X"))
-            
+
+            if self._closing:
+                return
             if active_chs:
                 QMessageBox.information(self, "完成", msg + f"\n已自動勾選 {len(active_chs)} 個通道。")
             else:
                 QMessageBox.warning(self, "警告", msg)
         else:
-            QMessageBox.warning(self, "執行失敗", msg)
+            self.active_channels = []
+            for row in range(32):
+                item = self.table.item(row, 2)
+                if item is not None and item.text() == "測量中..":
+                    self.table.setItem(row, 2, QTableWidgetItem("NA"))
+                self.table.setItem(row, 1, QTableWidgetItem("X"))
+            if not self._closing:
+                QMessageBox.warning(self, "執行失敗", msg)
 
     # --- 2. In Situ 校準 ---
     def start_in_situ(self):
-        if self._io_busy: return
+        if (self._closing or self._io_busy or self._worker is not None
+                or self._test_active or self._inst_unconfirmed or self._target_dirty
+                or not self.active_channels or self.inst is None):
+            return
         self._cal_valid = False  # #10 未經真機驗證：本輪成功前禁止測試。
         for ch in self.active_channels:
             self.table.setItem(ch-1, 3, QTableWidgetItem("校準中.."))
-            
-        t = InSituThread(self.inst, self.active_channels, self.cal_level_combo.currentText())
+
+        t = InSituThread(self.inst, list(self.active_channels), self.cal_level_combo.currentText())
         self._worker = t
         t.finished_signal.connect(self.on_insitu_finished)
         t.finished.connect(self._on_worker_done)
@@ -2031,7 +2138,8 @@ class BT2152App(QMainWindow):
                     text = "NA"
                 self.table.setItem(ch-1, 3, QTableWidgetItem(text))
 
-
+            if self._closing:
+                return
             if msg.startswith("校準完成，但存檔到記憶體 1 失敗："):
                 QMessageBox.warning(self, "存檔失敗", msg)
             else:
@@ -2039,7 +2147,8 @@ class BT2152App(QMainWindow):
         else:
             for ch in self.active_channels:
                 self.table.setItem(ch-1, 3, QTableWidgetItem("Error"))
-            QMessageBox.warning(self, "執行失敗", msg)
+            if not self._closing:
+                QMessageBox.warning(self, "執行失敗", msg)
 
     # --- 3. 開始測試 ---
     FIRST_DATA_WARN_S = 900
@@ -2512,48 +2621,40 @@ class BT2152App(QMainWindow):
         if self._force_close:
             event.accept()
             return
-        if self._io_busy:
-            QMessageBox.warning(self, "無法關閉", "儀器作業進行中，請稍候再關閉。")
-            event.ignore()
+        event.ignore()  # 關窗是非同步的：由 _continue_close 在作業收乾淨後呼叫 close()
+        if self._closing:
             return
-        if self._test_active:
+        worker = self._worker
+        cancel_worker = isinstance(worker, _PollingThread) and worker.isRunning()
+        if cancel_worker or self._test_active:
             if QMessageBox.question(
-                    self, "確認關閉", "測試仍在進行中，是否中斷測試並關閉？",
+                    self, "確認關閉", "儀器作業或測試仍在進行中，是否中斷並關閉？",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                event.ignore()
                 return
-        # 背景執行緒都要收乾淨，否則關窗時會出現 QThread: Destroyed while thread is still running
-        # 先等其他工作自然結束；不可取消 OCV／校準，否則關窗失敗後不會收到完成 signal。
-        # fetch_thread 由下方 stop_test 在背景 stop()+wait()，完成後 _on_close_stopped 才設 _force_close。
-        if self._worker is not None and self._worker.isRunning() and not self._worker.wait(5000):
-            QMessageBox.warning(self, "無法關閉", "背景作業尚未結束，已保留 CSV 與儀器連線；原工作未取消，請等工作完成後重試關閉。")
-            event.ignore()
-            return
-        # 上面的確認對話框跑過巢狀事件迴圈，期間可能已有停止作業（如自動停止）啟動。
-        event.ignore()
-        if self._io_busy:
-            QMessageBox.warning(self, "無法關閉", "儀器作業進行中，請稍候再關閉。")
-            return
-        # 停止（補抓＋ABORt）在背景跑，完成後由 _on_close_stopped 決定是否真的關窗。
-        self.stop_test(on_done=self._on_close_stopped)
+            # 對話框跑過巢狀事件迴圈，期間狀態可能已變；下面全部重新判斷。
+            if self._closing or self._force_close:
+                return
+            worker = self._worker
+            cancel_worker = isinstance(worker, _PollingThread) and worker.isRunning()
+        self._closing = True
+        self._close_timer.start(self.CLOSE_TIMEOUT_MS)
+        if cancel_worker:
+            # 取消 OCV／校準：那是本程式啟動的操作，之後要送 ABORt 並確認。
+            worker.stop()
+            self._test_active = True
+        self._refresh_controls()
+        self._refresh_status()
+        self._continue_close()
+        if self._force_close:
+            event.accept()  # 巢狀 close() 在 closeEvent 內無效，直接由本事件接受
 
-    def _on_close_stopped(self, ok, data_ok):
-        if not ok:
-            if QMessageBox.question(
-                    self, "確認強制關閉", "儀器狀態未確認，仍要強制關閉？",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
-            self._close_csv_file(warn=False)
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.wait()
-        if self.inst is not None:
-            try:
-                self.inst.close()
-            except Exception as e:
-                if ok:
-                    QMessageBox.warning(self, "關閉連線失敗", str(e))
-        self._force_close = True
-        self.close()
+    def _on_close_stopped(self, stopped, data_ok):
+        if not self._closing or self._force_close:
+            return
+        if stopped:
+            self._continue_close()
+        else:
+            self._ask_close_unconfirmed()
 
 def _mock_gui(**kw):
     """明確設定狀態，避免 Mock 自動產生的 truthy 欄位讓守門測試假通過。"""
@@ -3221,7 +3322,251 @@ def _selftest_lifecycle():
         old.close.assert_called_once_with()
         assert gui._cal_valid is False
 
+    _selftest_lifecycle_gui()
     print("_selftest_lifecycle 全部通過")
+
+
+def _selftest_lifecycle_gui():
+    """T6：用真視窗＋MockInstrument 走完整連線／OCV／校準／關窗流程（stop_test 與開始測試的守門屬 T5，不在此驗）。"""
+    import tempfile
+    from unittest.mock import Mock, patch
+
+    sent, closed = [], []
+    orig_write, orig_close = MockInstrument.write, MockInstrument.close
+    MockInstrument.write = lambda self, c: (sent.append(c), orig_write(self, c))[1]
+    MockInstrument.close = lambda self: (closed.append(1), orig_close(self))[1]
+    shown = []
+
+    def popup(kind):
+        return lambda *a, **k: shown.append((kind, a[1] if len(a) > 1 else "")) or QMessageBox.Yes
+
+    def pump(cond, sec, what):
+        end = time.time() + sec
+        while not cond():
+            QApplication.processEvents()
+            time.sleep(0.01)
+            assert time.time() < end, f"TIMEOUT {what}: {shown}"
+
+    def new_app():
+        app = BT2152App()
+        app.show()
+        app.chk_sim_mode.setChecked(True)
+        return app
+
+    def ready_app(cal=True):
+        app = new_app()
+        app.start_ocv()
+        pump(lambda: app._worker is None and not app._io_busy and app.active_channels, 20, "OCV")
+        if cal:
+            app.start_in_situ()
+            pump(lambda: app._worker is None and app._cal_valid, 20, "校準")
+        return app
+
+    def finish(app):
+        app._closing = False
+        app._force_close = True
+        app.close()
+
+    patches = [patch.object(QMessageBox, n, staticmethod(popup(n)))
+               for n in ("information", "warning", "critical", "question")]
+    for p_ in patches:
+        p_.start()
+    try:
+        # (1) 結果 slot：顯示規則、失敗收尾、關窗中不彈窗。
+        app = new_app()
+        values = [3.7, float("nan"), 4.352, 2.5, 9.91e37]
+        app.on_ocv_finished(True, "OCV偵測完成。", [1], values)
+        texts = [app.table.item(r, 2).text() for r in range(6)]
+        assert texts == ["3.700", "NA", "4.352 >4.3V 排除", "2.500", "NA", "NA"], texts
+        assert app.active_channels == [1] and app.table.item(0, 1).text() == "V"
+        assert app.table.item(2, 1).text() == "X" and shown[-1][0] == "information"
+        app._launch_ocv = Mock()
+        shown.clear()
+        app.on_ocv_finished(False, "失敗", [], [])
+        assert app.active_channels == [] and shown[-1][0] == "warning"
+        assert all(app.table.item(r, 1).text() == "X" for r in range(32))
+        for r in range(32):
+            app.table.setItem(r, 2, QTableWidgetItem("測量中.."))
+        app.on_ocv_finished(False, "失敗", [], [])
+        assert all(app.table.item(r, 2).text() == "NA" for r in range(32))
+        shown.clear()
+        app._closing = True
+        app.on_ocv_finished(True, "完成", [1], [3.7])
+        app.on_ocv_finished(False, "失敗", [], [])
+        app.active_channels = [1]
+        app.on_insitu_finished(True, "完成", [0.1])
+        app.on_insitu_finished(False, "失敗", [])
+        app.on_search_finished(True, "ok", ["A"])
+        app.on_search_finished(False, "bad", [])
+        app._on_connected(True, OSError("x"), 3.0)
+        assert shown == [], shown
+        app._closing = False
+        app._target_dirty = True
+        app._on_connected(True, None, 3.0)
+        assert not app._target_dirty and app._launch_ocv.call_count == 1
+        app._target_dirty = True
+        app._closing = True
+        app._on_connected(True, None, 3.0)
+        assert not app._target_dirty and app._launch_ocv.call_count == 1  # 關窗中不啟動 OCV
+        app._closing = False
+        app._on_connected(True, OSError("連線失敗"), 3.0)
+        assert shown[-1][0] == "critical" and app.active_channels == []
+        assert all(app.table.item(r, 1).text() == "X" for r in range(32))
+        finish(app)
+
+        # (2) 入口守門：關窗中搜尋／OCV／校準都不得啟動任何作業。
+        app = ready_app()
+        sent.clear()
+        for flag, value in (("_closing", True), ("_io_busy", True), ("_worker", object()),
+                            ("_test_active", True), ("_inst_unconfirmed", True), ("_target_dirty", True)):
+            setattr(app, flag, value)
+            with patch.object(app, "_run_io") as run_io, patch.object(app, "_refresh_controls"):
+                if flag != "_target_dirty":  # 重新 OCV 正是清除 dirty 的途徑，不擋
+                    app.start_ocv()
+                    app.search_instruments()
+                app.start_in_situ()
+                run_io.assert_not_called()
+            assert app._worker is (value if flag == "_worker" else None) and sent == [], flag
+            setattr(app, flag, None if flag == "_worker" else False)
+        app.active_channels = []
+        app.start_in_situ()  # 通道為空
+        assert app._worker is None and sent == []
+        finish(app)
+
+        # (3) 位址／模式改變立即使校準與開始失效；搜尋結果位址不變則維持有效。
+        app = ready_app()
+        assert app.btn_start.isEnabled() and not app._target_dirty
+        addr = app.io_addr_input.currentText()
+        app.on_search_finished(True, "找到", [addr, "TCPIP0::other::inst0::INSTR"])
+        app.on_search_finished(True, "找到", [])
+        app.on_search_finished(True, "找到", ["TCPIP0::other::inst0::INSTR"])
+        assert app.io_addr_input.currentText() == addr and not app._target_dirty
+        assert app._cal_valid and app.btn_start.isEnabled() and app.btn_cal.isEnabled()
+        app.io_addr_input.setEditText(addr + "x")
+        assert app._target_dirty and not app._cal_valid
+        assert not app.btn_cal.isEnabled() and not app.btn_start.isEnabled()
+        finish(app)
+        app = ready_app()
+        app.chk_sim_mode.setChecked(False)
+        assert app._target_dirty and not app.btn_cal.isEnabled() and not app.btn_start.isEnabled()
+        app.chk_sim_mode.setChecked(True)  # 改了再改回來仍算失效
+        assert app._target_dirty and not app.btn_start.isEnabled()
+        sent.clear()
+        app.start_in_situ()  # 入口也要擋，不只靠按鈕
+        assert app._worker is None and sent == []
+        finish(app)
+
+        # (4) 閒置關窗：不送 ABORt、只需一次 close()、連線關閉一次。
+        app = ready_app()
+        sent.clear(); closed.clear()
+        assert app.close() is True and app._force_close and not app.isVisible()
+        assert sent.count("ABORt") == 0 and len(closed) == 1 and app._worker is None
+        assert not app._close_timer.isActive()
+
+        # (5) 連線中關窗：等連線完成、不啟動 OCV、不送 ABORt。
+        app = new_app()
+        sent.clear()
+        app.start_ocv()
+        assert app._io_busy
+        assert app.close() is False and app._closing
+        pump(lambda: app._force_close, 10, "連線中關窗")
+        assert sent.count("ABORt") == 0 and "INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:32)" not in sent
+        assert app._worker is None and not app.isVisible()
+
+        # (6) OCV／校準中關窗：取消輪詢、送 ABORt 一次、約 12 秒內完成。
+        for kind in ("OCV", "校準"):
+            app = ready_app(cal=False) if kind == "校準" else new_app()
+            if kind == "OCV":
+                app.start_ocv()
+                pump(lambda: app._worker is not None, 10, "OCV 執行緒")
+            else:
+                app.start_in_situ()
+                assert isinstance(app._worker, InSituThread)
+            thread = app._worker
+            sent.clear()
+            t0 = time.time()
+            assert app.close() is False and app._closing and app._test_active
+            assert not app.btn_stop.isEnabled() and not app.btn_start.isEnabled()
+            pump(lambda: app._force_close, 15, f"{kind} 中關窗")
+            assert time.time() - t0 < 12, time.time() - t0
+            assert sent.count("ABORt") == 1 and not thread.isRunning()
+            assert app._worker is None and not app._io_busy
+
+        # (7) 測試中關窗：停止一次、所有執行緒結束；INIT 進行中關窗也會停止剛啟動的測試。
+        for during_init in (False, True):
+            app = ready_app()
+            app.filepath_input.setText(os.path.join(tempfile.mkdtemp(), "o.csv"))
+            app.interval_input.setText("5")
+            app.start_test()
+            if during_init:
+                assert app._io_busy
+            else:
+                pump(lambda: len(app.time_data) > 0, 20, "首筆資料")
+            sent.clear()
+            assert app.close() is False and app._closing
+            pump(lambda: app._force_close, 25, "測試中關窗")
+            assert sent.count("ABORt") == 1, sent
+            ft = getattr(app, "fetch_thread", None)
+            assert ft is None or not ft.isRunning()
+            assert app._worker is None and not app._io_busy and not app.isVisible()
+
+        # (8) 狀態未確認：三個選項各一案；重試不可補抓、不手動。
+        for choice in ("retry", "force", "cancel", "retry-fail"):
+            app = ready_app(cal=False)
+            app.inst = MockInstrument()
+            app._test_active = app._inst_unconfirmed = True
+            app._refresh_controls()
+            choices = iter(["retry", "cancel"] if choice == "retry-fail" else [choice])
+            asked = []
+            app._ask_close_choice = lambda: asked.append(1) or next(choices)
+            sent.clear(); closed.clear()
+            with patch.object(FetchThread, "_fetch_once") as fetch_once, \
+                    patch.object(app, "stop_test", wraps=app.stop_test) as stop:
+                if choice == "retry-fail":
+                    app.inst.write = Mock(side_effect=OSError("ABORt 失敗"))
+                    app.inst.resync = Mock()
+                app.close()
+                if choice in ("retry", "force"):
+                    pump(lambda: app._force_close, 10, choice)
+                else:
+                    pump(lambda: not app._closing and not app._io_busy, 10, choice)
+                fetch_once.assert_not_called()
+            assert len(asked) == (2 if choice == "retry-fail" else 1), asked
+            if choice == "retry":
+                stop.assert_called_once_with(manual=False, allow_rebuild=True, on_done=app._on_close_stopped)
+                assert sent.count("ABORt") == 1 and not app._inst_unconfirmed and len(closed) == 1
+            elif choice == "force":
+                stop.assert_not_called()
+                assert sent.count("ABORt") == 0 and len(closed) == 1
+            else:
+                assert not app._force_close and not app._closing and not app._close_timer.isActive()
+                assert app._inst_unconfirmed and app.btn_stop.isEnabled() and len(closed) == 0
+                if choice == "cancel":
+                    stop.assert_not_called()
+                else:
+                    stop.assert_called_once_with(manual=False, allow_rebuild=True, on_done=app._on_close_stopped)
+            finish(app)
+
+        # (9) 搜尋卡住：逾時後取消關閉並提示，之後可再關閉。
+        app = new_app()
+        gate = threading.Event()
+        app.rm = Mock()
+        app.rm.list_resources.side_effect = lambda: gate.wait(20) and []
+        app.CLOSE_TIMEOUT_MS = 300
+        app.search_instruments()
+        assert isinstance(app._worker, ResourceSearchThread) and not app.btn_search.isEnabled()
+        shown.clear()
+        assert app.close() is False and app._closing and app._close_timer.isActive()
+        pump(lambda: not app._closing, 5, "搜尋逾時")
+        assert shown[-1][0] == "information" and not app._force_close and app.isVisible()
+        gate.set()
+        pump(lambda: app._worker is None, 5, "搜尋結束")
+        assert app.btn_detect.isEnabled() and app.btn_search.text() == "搜尋儀器"
+        assert app.close() is True and app._force_close
+    finally:
+        for p_ in patches:
+            p_.stop()
+        MockInstrument.write, MockInstrument.close = orig_write, orig_close
 
 
 def _selftest_markers():
