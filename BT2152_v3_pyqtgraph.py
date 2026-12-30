@@ -184,6 +184,8 @@ class _PollingThread(QThread):
     """共用的 `SENS:*:AVAIlable?` 輪詢：原本的 while 迴圈沒有逾時也沒有取消旗標，
     指令被拒或保護事件發生時會永久空轉，對應的按鈕就永遠 disabled，關窗也停不下來。"""
 
+    ERR_POLL_S = 5
+
     def __init__(self, inst):
         super().__init__()
         self.inst = inst
@@ -227,13 +229,21 @@ class _PollingThread(QThread):
                 f"等待 {query} 歸零逾時（{settle_s} 秒），SYST:ERR? 無錯誤（{err}）；"
                 "儀器未受理指令或狀態不明，停止以避免讀取上一輪舊資料")
 
-        deadline = time.monotonic() + timeout_s
+        next_error_poll = time.monotonic()
+        deadline = next_error_poll + timeout_s
         while not self._cancelled:
             available = int(self.inst.query(query))
             if self._cancelled:
                 return False
             if available == 1:
                 return True
+            if time.monotonic() >= next_error_poll:
+                errors = _read_instrument_errors(self.inst)
+                if self._cancelled:
+                    return False
+                if errors:
+                    raise RuntimeError(f"等待 {query} 時發生儀器錯誤：" + "; ".join(errors))
+                next_error_poll = time.monotonic() + self.ERR_POLL_S
             if time.monotonic() > deadline:
                 raise TimeoutError(f"等待 {query} 逾時（{timeout_s} 秒），請檢查儀器狀態或保護事件")
             time.sleep(1)
@@ -249,23 +259,35 @@ class OcvThread(_PollingThread):
 
     def run(self):
         try:
-            self.inst.write("*CLS")  # 清舊錯誤，避免 _wait_available 的 SYST:ERR? 誤報（未經真機驗證）
-            self.inst.write("INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:32)")
+            _ensure_idle(self.inst, "OCV 前")
+            license_reply = self.inst.query("SYST:LIC:CAT?")
+            match = re.search(r"[+-]?\d+", license_reply)
+            channel_count = int(match.group()) if match else 0
+            if not 1 <= channel_count <= 32:
+                raise ValueError(f"無法判讀授權通道數（須為 1–32）：{license_reply!r}")
+
+            chanlist = f"(@1:{channel_count})"
+            self.inst.write(f"INIT:TEST:OCV 4.5, 0.5, 0.01, 1, {chanlist}")
             if not self._wait_available("SENS:OCV:AVAI?", OCV_WAIT_TIMEOUT_S):
                 return
 
-            ocv_data = self.inst.query("FETC:VOLT:OCV? (@1:32)").strip().split(',')
-            
+            ocv_reply = self.inst.query(f"FETC:VOLT:OCV? {chanlist}").strip()
+            ocv_data = ocv_reply.split(',') if ocv_reply else []
+            if len(ocv_data) != channel_count:
+                raise ValueError(f"OCV 筆數不符：預期 {channel_count} 筆，收到 {len(ocv_data)} 筆")
+
             active_channels = []
             valid_ocvs = []
             
             for i, v_str in enumerate(ocv_data, 1):
                 v = float(v_str)
-                if self.min_ocv <= v <= 4.5:
+                if not math.isfinite(v) or v > SENTINEL_THRESHOLD:
+                    v = float('nan')
+                if self.min_ocv <= v <= TEST_OVP_V:
                     active_channels.append(i)
                 valid_ocvs.append(v)
             
-            msg = "OCV偵測完成。" if active_channels else "無可用通道大於最低電壓設定。"
+            msg = "OCV偵測完成。" if active_channels else "無通道符合 OCV 電壓範圍。"
             self.finished_signal.emit(True, msg, active_channels, valid_ocvs)
             
         except Exception as e:
@@ -290,15 +312,27 @@ class InSituThread(_PollingThread):
                 
             active_str = ",".join(map(str, self.active_channels))
             
-            self.inst.write("*CLS")  # 同 OCV：先清舊錯誤（未經真機驗證）
+            _ensure_idle(self.inst, "In Situ 校準前")
             self.inst.write(f"CONF:INS:CURR {self.cal_level}")
+            errors = _read_instrument_errors(self.inst)
+            if errors:
+                raise RuntimeError("設定 In Situ 校準電流失敗：" + "; ".join(errors))
             self.inst.write(f"CAL:WIRE:RES:INS (@{active_str})")
             if not self._wait_available("SENS:WIRE:RES:AVAI?", INSITU_WAIT_TIMEOUT_S):
                 return
 
             res_data = self.inst.query(f"CAL:WIRE:RES:VAL? (@{active_str})").strip().split(',')
             # #10 未經真機驗證：全部通道通過驗證後才可存檔、回報成功。
-            res_data = _validate_wire_res(res_data, self.active_channels, WIRE_RES_MAX_OHM)
+            try:
+                res_data = _validate_wire_res(res_data, self.active_channels, WIRE_RES_MAX_OHM)
+            except ValueError as exc:
+                try:
+                    errors = _read_instrument_errors(self.inst)
+                except Exception as read_exc:
+                    raise RuntimeError(f"{exc}；讀取儀器錯誤失敗：{read_exc}") from exc
+                if errors:
+                    raise RuntimeError(f"{exc}；本輪儀器錯誤：" + "; ".join(errors)) from exc
+                raise
             # #10 未經真機驗證：本輪有儀器錯誤不存檔；存檔錯誤不否定已驗證的工作值。
             errors = _read_instrument_errors(self.inst)
             if errors:
@@ -2496,6 +2530,7 @@ def _selftest_wire_res():
     """#10 未經真機驗證：假儀器確認驗值、error queue 與存檔。"""
 
     channels = [2, 7]
+    no_error = '+0,"No error"'
 
     class _StubInst(MockInstrument):
         def __init__(self, response, errors=()):
@@ -2523,6 +2558,14 @@ def _selftest_wire_res():
                 return err
             return super().query(cmd)
 
+    def calibrate(inst):
+        thread = InSituThread(inst, channels, "MED")
+        results = []
+        thread.finished_signal.connect(lambda *args: results.append(args))
+        thread.run()
+        assert len(results) == 1, results
+        return results[0]
+
     # 未經真機驗證：每案帶期望值；None 表示檢查 MockInstrument 的產值範圍。
     cases = [(None, True, None, None), ("0.05,5.0", True, [0.05, 5.0], None),
              ("+5.000000E-02, +1.000000E-01\n", True, [0.05, 0.1], None),
@@ -2534,22 +2577,17 @@ def _selftest_wire_res():
 
     for response, expected, expected_values, detail in cases:
         inst = _StubInst(response)
-        thread = InSituThread(inst, channels, "MED")
-        results = []
-        thread.finished_signal.connect(lambda *args: results.append(args))
-        thread.run()
-        assert len(results) == 1, results
-        success, msg, values = results[0]
-        assert success is expected, results
+        success, msg, values = calibrate(inst)
+        assert success is expected, msg
         assert inst.writes.count("CAL:WIRE:RES:SAVE 1") == int(expected), inst.writes
         if expected:
             if expected_values is None:  # 保留 MockInstrument 的校準產值與回傳格式。
                 assert len(values) == len(channels) and all(0.05 <= v <= 0.25 for v in values), values
             else:
                 assert values == expected_values, values
-            assert inst.error_reads == ['+0,"No error"', '+0,"No error"'], inst.error_reads
+            assert inst.error_reads == [no_error] * 4, inst.error_reads
         else:
-            assert values == expected_values and detail in msg and "原始值" in msg, results
+            assert values == expected_values and detail in msg and "原始值" in msg, msg
             assert WIRE_RES_FAILURE_NOTE in msg, msg
             assert (str(channels) if detail == "筆數不符" else "通道 7") in msg, msg
             if detail in ("0", "-0.1", "0.000999"):
@@ -2560,7 +2598,7 @@ def _selftest_wire_res():
                 assert "必須為有限值" in msg and "sentinel" not in msg, msg
             if detail == "9.91E37":
                 assert "無效值 sentinel" in msg and "必須為有限值" not in msg, msg
-            assert not inst.error_reads, inst.error_reads
+            assert inst.error_reads == [no_error] * 3, inst.error_reads
 
     # 未經真機驗證：數值合法但本輪有錯不 SAVE；SAVE 後有錯仍成功並警告。
     error = '-222,"Data out of range"'
@@ -2571,21 +2609,28 @@ def _selftest_wire_res():
             (["garbage"], False, 0, "無法判讀 SYST:ERR?"),
             (['0,"No error"', "garbage"], False, 1, "無法判讀 SYST:ERR?"),
             (['0,"No error"', OSError("通訊失敗")], False, 1, "通訊失敗")):
-        inst = _StubInst("0.05,0.1", errors)
-        thread = InSituThread(inst, channels, "MED")
-        results = []
-        thread.finished_signal.connect(lambda *args: results.append(args))
-        thread.run()
-        assert len(results) == 1, results
-        success, msg, values = results[0]
-        assert success is expected and detail in msg, results
-        assert values == ([0.05, 0.1] if expected else []), results
+        inst = _StubInst("0.05,0.1", [no_error, no_error, *errors])
+        success, msg, values = calibrate(inst)
+        assert success is expected and detail in msg, msg
+        assert values == ([0.05, 0.1] if expected else []), values
         assert inst.writes.count("CAL:WIRE:RES:SAVE 1") == saves, inst.writes
-        assert len(inst.error_reads) == len(errors), inst.error_reads
+        assert len(inst.error_reads) == len(errors) + 2, inst.error_reads
         if error in errors:
             assert error in msg, msg
         if error2 in errors:
             assert error2 in msg, msg
+
+    inst = _StubInst("0.05,0.1", [no_error, error, no_error])
+    success, msg, values = calibrate(inst)
+    assert not success and not values and error in msg, msg
+    assert inst.writes == ["CONF:INS:CURR MED"], inst.writes
+
+    for errors, detail in (([error, no_error], error), ([OSError("通訊失敗")], "通訊失敗")):
+        inst = _StubInst("0.05,5.01", [no_error, no_error, *errors])
+        success, msg, values = calibrate(inst)
+        assert not success and not values, msg
+        assert all(part in msg for part in ("通道 7", "原始值='5.01'", detail)), msg
+        assert "CAL:WIRE:RES:SAVE 1" not in inst.writes, inst.writes
 
     # 未經真機驗證：錯誤讀取有上限。
     inst = _StubInst("0.05,0.1", [error] * 11)
@@ -2722,7 +2767,10 @@ def _selftest_markers():
 
 def _selftest_wait_available():
     """#9 的假儀器自檢；AVAI? 受理判斷未經真機驗證。"""
+    from unittest.mock import Mock, patch
+
     query = "SENS:OCV:AVAI?"
+    no_error = '+0,"No error"'
 
     class _StubInst:
         def __init__(self, values, error='+0,"No error"', cancel_at=None, cancel_on_err=False):
@@ -2786,6 +2834,103 @@ def _selftest_wait_available():
     # 查錯期間被取消：回 False，不拋例外。
     inst = _StubInst([], error='-200,"x"', cancel_on_err=True)
     assert make_thread(inst)._wait_available(query, 1, settle_s=0.01) is False
+
+    inst = _StubInst(["0", "0"], cancel_on_err=True)
+    assert make_thread(inst)._wait_available(query, 1) is False
+    assert inst.commands == [query, query, "SYST:ERR?"], inst.commands
+
+    # 主迴圈第一次未完成就查錯，之後每五秒查一次。
+    now = 0
+    error_poll_times = []
+    inst = _StubInst(["0"] * 12 + ["1"])
+    original_query = inst.query
+
+    def timed_query(cmd):
+        if cmd == "SYST:ERR?":
+            error_poll_times.append(now)
+        return original_query(cmd)
+
+    def advance_clock(seconds):
+        nonlocal now
+        now += seconds
+
+    inst.query = timed_query
+    with patch.object(time, "monotonic", side_effect=lambda: now), \
+            patch.object(time, "sleep", side_effect=advance_clock):
+        assert make_thread(inst)._wait_available(query, 20) is True
+    assert error_poll_times == [0, 5, 10], error_poll_times
+    assert inst.commands[:3] == [query, query, "SYST:ERR?"], inst.commands
+
+    def run_worker(thread):
+        results = []
+        thread.finished_signal.connect(lambda *args: results.append(args))
+        thread.run()
+        assert len(results) == 1, results
+        return results[0]
+
+    for count, license_reply in ((4, "004"), (16, '"016"'), (32, "+32")):
+        chanlist = f"(@1:{count})"
+        fetch_query = f"FETC:VOLT:OCV? {chanlist}"
+        samples = ["4.300", "4.301", "9.91E37", "inf"] + ["2.0"] * (count - 4)
+        for response in (samples, samples[:-1]):
+            replies = {
+                "SYST:ERR?": no_error,
+                "STAT:OPER:COND?": "0",
+                "SYST:LIC:CAT?": license_reply,
+                fetch_query: ",".join(response),
+            }
+            available = iter(("0", "1"))
+            inst = Mock()
+            inst.query.side_effect = lambda cmd: next(available) if cmd == query else replies[cmd]
+            success, msg, active, values = run_worker(OcvThread(inst, 2.5))
+            inst.write.assert_called_once_with(f"INIT:TEST:OCV 4.5, 0.5, 0.01, 1, {chanlist}")
+            inst.query.assert_called_with(fetch_query)
+            if len(response) == count:
+                assert success and active == [1] and len(values) == count, msg
+                assert values[:2] == [4.300, 4.301], values
+                assert all(math.isnan(value) for value in values[2:4]), values
+            else:
+                assert not success and "OCV 筆數不符" in msg and not active and not values, msg
+
+    for license_reply in ("no license", "000", "+33", "-4"):
+        replies = {"SYST:ERR?": no_error, "STAT:OPER:COND?": "0", "SYST:LIC:CAT?": license_reply}
+        inst = Mock()
+        inst.query.side_effect = replies.__getitem__
+        success, msg, active, values = run_worker(OcvThread(inst, 2.5))
+        assert not success and repr(license_reply) in msg and not active and not values, msg
+        inst.write.assert_not_called()
+
+    # 兩種作業都必須在忙碌時拒絕啟動，且在 AVAI? 恆為 0 時迅速報出拒絕原因。
+    rejection = '-200,"Execution error"'
+    for worker, args, available_query, start_command in (
+            (OcvThread, (2.5,), query, "INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:4)"),
+            (InSituThread, ([1], "MED"), "SENS:WIRE:RES:AVAI?", "CAL:WIRE:RES:INS (@1)")):
+        inst = Mock()
+        replies = {"SYST:ERR?": no_error, "STAT:OPER:COND?": str(OPER_MEASURING)}
+        inst.query.side_effect = replies.__getitem__
+        success, msg, *_ = run_worker(worker(inst, *args))
+        assert not success and "儀器正在量測" in msg, msg
+        inst.write.assert_not_called()
+
+        inst = Mock()
+        errors = deque()
+        replies = {"STAT:OPER:COND?": "0", "SYST:LIC:CAT?": "004", available_query: "0"}
+
+        def query_after_start(cmd):
+            if cmd == "SYST:ERR?":
+                return errors.popleft() if errors else no_error
+            return replies[cmd]
+
+        def reject_start(cmd):
+            if cmd == start_command:
+                errors.append(rejection)
+
+        inst.query.side_effect = query_after_start
+        inst.write.side_effect = reject_start
+        start = time.monotonic()
+        success, msg, *_ = run_worker(worker(inst, *args))
+        assert not success and rejection in msg and time.monotonic() - start < 10, msg
+        assert inst.write.call_args.args == (start_command,), inst.write.call_args
 
     print("_selftest_wait_available 全部通過")
 
