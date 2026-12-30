@@ -1726,15 +1726,32 @@ class BT2152App(QMainWindow):
 
     # --- 記錄總時間 / 進度條 ---
     def _update_test_progress(self):
-        if self.test_start_time is None or not self.test_duration:
+        if self._stopping or self._closing or self._init_time is None:
             return
-        elapsed = time.monotonic() - self.test_start_time
-        percent = min(100, int(elapsed / self.test_duration * 100))
-        self.progress_bar.setValue(percent)
-        if elapsed >= self.test_duration:
-            self.progress_timer.stop()
-            self.stop_test(on_done=lambda stopped, data_ok: stopped and QMessageBox.information(
-                self, "測試完成", "已達設定的總紀錄時間，測試自動停止。"))
+        now = time.monotonic()
+        if self.test_start_time is None:
+            elapsed = int(now - self._init_time)
+            self.progress_bar.setFormat(f"匹配中 {elapsed // 60:02d}:{elapsed % 60:02d}")
+            if elapsed >= self.FIRST_DATA_WARN_S and self._match_warning is None:
+                self._match_warning = f"匹配已達 {elapsed} 秒，仍無資料點，請檢查儀器。"
+                self._data_gap = self._match_warning
+                log.warning(self._match_warning)
+                self._refresh_status()
+            return
+        if not self.test_duration:
+            return
+        elapsed = now - self.test_start_time
+        self.progress_bar.setValue(min(100, int(elapsed / self.test_duration * 100)))
+        if elapsed < self.test_duration or not self.progress_timer.isActive():
+            return
+        # fatal 訊號可能尚在佇列中，或使用者仍在回答第一次詢問。
+        if self._asking_abort or (self.fetch_thread._fatal_error and not self._fetch_dead):
+            return
+        self.progress_timer.stop()
+        if self._fetch_dead:
+            self._ask_fetch_abort("已達設定的總紀錄時間", self._fetch_dead)
+        else:
+            self._finish_test("已達設定的總紀錄時間")
 
     def on_temp_update(self, value):
         """更新外部熱敏電阻溫度即時顯示 (value 為 NaN 代表感測器未接)"""
@@ -2025,35 +2042,35 @@ class BT2152App(QMainWindow):
             QMessageBox.warning(self, "執行失敗", msg)
 
     # --- 3. 開始測試 ---
+    FIRST_DATA_WARN_S = 900
+    BACKFILL_MAX_S = 30
+
     def start_test(self):
-        if self._io_busy: return
-        # #10 未經真機驗證：CSV 覆寫詢問前先檢查，避免程式呼叫繞過按鈕。
-        if not (self.active_channels and self._cal_ok() and not self._inst_unconfirmed):
-            QMessageBox.warning(self, "警告", "請先完成 OCV 偵測並重新校準成功，確認儀器狀態後才能測試。")
-            return
-        if self._worker is not None:
-            QMessageBox.warning(self, "警告", "背景作業仍在執行中，請等作業結束後再開始測試。")
+        def ready():
+            return (not self._closing and not self._io_busy and self._worker is None
+                    and not self._test_active and not self._inst_unconfirmed
+                    and not self._target_dirty and self.active_channels and self._cal_ok())
+
+        if not ready():
+            if not (self._closing or self._io_busy or self._test_active):
+                QMessageBox.warning(self, "警告", "請先完成 OCV 偵測並重新校準成功，確認儀器狀態後才能測試。")
             return
         filepath = self.filepath_input.text()
         if not filepath:
             QMessageBox.warning(self, "警告", "請先設定 CSV 檔案儲存路徑")
             return
-        if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
-            if QMessageBox.question(
-                    self, "確認覆寫", f"CSV 檔案已有資料，是否覆寫？\n{filepath}",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
-            
         try:
             interval = int(self.interval_input.text())
             # 手冊 INIT:TEST:MATC 的 <tint> 範圍為 1~256 秒；超過會被儀器丟進 error queue，
             # write() 不會拋例外，結果是 GUI 顯示測試進行中卻永遠讀不到資料。
             if not (5 <= interval <= 256): raise ValueError
-        except:
+        except ValueError:
             QMessageBox.warning(self, "警告", "間隔時間必須為 5~256 的整數（手冊 <tint> 上限 256 秒）")
             return
             
-        if not (self.chk_v.isChecked() or self.chk_i.isChecked()):
+        fetch_v, fetch_i = self.chk_v.isChecked(), self.chk_i.isChecked()
+        fetch_temp = self.chk_temp.isChecked()
+        if not (fetch_v or fetch_i):
             QMessageBox.warning(self, "警告", "請在設定區至少勾選擷取電壓或電流")
             return
 
@@ -2064,39 +2081,126 @@ class BT2152App(QMainWindow):
                 if len(parts) != 3: raise ValueError
                 h, m, s = (int(p) for p in parts)
                 if h < 0 or not (0 <= m < 60) or not (0 <= s < 60): raise ValueError
-                self.test_duration = h * 3600 + m * 60 + s
-                if self.test_duration <= 0: raise ValueError
+                duration = h * 3600 + m * 60 + s
+                if duration <= 0: raise ValueError
             except ValueError:
                 QMessageBox.warning(self, "警告", "總紀錄時間格式須為 HH:MM:SS(例如 01:30:00)，或留空代表不限制")
                 return
         else:
-            self.test_duration = None
+            duration = None
 
         # 手冊：<time> 單位為分鐘，最大測試時長 = tint × 24 小時。
         # 留空時使用儀器上限，並明確提示；超過上限的指定時長直接拒絕。
         max_test_minutes = interval * 24 * 60
         limit_text = f"{interval * 24}:00:00（{interval * 24} 小時）"
-        if self.test_duration:
-            if self.test_duration > max_test_minutes * 60:
+        if duration:
+            if duration > max_test_minutes * 60:
                 QMessageBox.warning(self, "超過儀器時長上限", f"目前間隔 {interval} 秒，測試時長上限為 {limit_text}。")
                 return
-            test_minutes = math.ceil(self.test_duration / 60)
+            test_minutes = math.ceil(duration / 60)
         else:
             test_minutes = max_test_minutes
 
         # #11 未經真機驗證：<time> 為分鐘；自停後 POIN? 是否保留總點數待確認。
         expected_total_points = _expected_total_points(test_minutes, interval)
-        if self.test_duration is None:
+        if duration is None:
             QMessageBox.information(
                 self, "儀器時長上限",
                 f"未指定總時間；目前間隔 {interval} 秒，儀器最多記錄 {limit_text}。"
                 f"預期取得 {expected_total_points} 點後自動停止；"
                 "若儀器點數不足未自動停止，請手動中斷。")
 
-        self._stopping = False
-        self._fetch_dead = None
-        self._data_gap = None
+            if not ready():
+                return
 
+        # 對話框會跑巢狀事件迴圈，覆寫檔案前再確認狀態。
+        csv_file = None
+        try:
+            if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+                if QMessageBox.question(
+                        self, "確認覆寫", f"CSV 檔案已有資料，是否覆寫？\n{filepath}",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+            if not ready():
+                return
+            csv_file = open(filepath, mode='w', newline='')
+            writer = csv.writer(csv_file)
+            header = ["Time(s)"]
+            for ch in self.active_channels:
+                if fetch_v: header.append(f"CH{ch}_V")
+                if fetch_i: header.append(f"CH{ch}_uA")
+            if fetch_temp:
+                header.append("Temp_C")
+            writer.writerow(header)
+            csv_file.flush()
+        except (OSError, ValueError, csv.Error) as e:
+            if csv_file is not None:
+                try:
+                    csv_file.close()
+                except (OSError, ValueError):
+                    log.exception("表頭寫入失敗後無法關閉 CSV")
+            title = "無法建立 CSV" if csv_file is None else "CSV 表頭寫入失敗"
+            QMessageBox.critical(self, title, f"{filepath}\n{e}")
+            return
+
+        active_str = ",".join(map(str, self.active_channels))
+        cmd = (f"INIT:TEST:MATC {test_minutes}, {TEST_OVP_V}, {TEST_UVP_V}, {TEST_RES_OHM}, "
+               f"{interval}, {TEST_CURR_A}, {TEST_OCP_A}, (@{active_str})")
+        inst = self.inst
+
+        def job():
+            try:
+                _ensure_idle(inst, "INIT:TEST:MATC 前")
+            except _StartRejected:
+                raise
+            except Exception as e:
+                raise _StartRejected(f"送出 INIT 前的檢查失敗：{e}") from e
+            inst.write(cmd)
+            errors = _read_instrument_errors(inst)
+            if not errors:
+                return
+            text = "儀器回報錯誤：" + "; ".join(errors)
+            if any(int(e.split(",", 1)[0]) == -213 for e in errors):
+                raise _StartRejected(text)  # 已有別的測試在跑，不可中止
+            # 量測值被截斷也可能回 -222，不能單看錯誤碼判定未啟動。
+            deadline = time.monotonic() + IDLE_GRACE_S
+            while time.monotonic() < deadline:
+                if _is_measuring(inst):
+                    raise RuntimeError(text)
+                time.sleep(0.25)
+            raise _StartRejected(text)
+
+        self.csv_file, self.csv_writer = csv_file, writer
+        self.fetch_thread = None
+        self.test_duration = duration
+        self._test_active = True
+        self._run_io(job, lambda r, e: self._on_test_started(
+            e, interval, filepath, fetch_v, fetch_i, fetch_temp, expected_total_points))
+
+    def _on_test_started(self, exc, interval, filepath, fetch_v, fetch_i, fetch_temp, expected_total_points):
+        if isinstance(exc, _StartRejected):
+            self._test_active = False
+            message = str(exc)
+            if not self._close_csv_file(warn=False):
+                message += "\nCSV 關閉失敗，請檢查檔案。"
+            self._refresh_controls()
+            self._refresh_status()
+            QMessageBox.critical(self, "啟動失敗", message)
+            return
+        if exc is not None:
+            # INIT 可能已送達，先中斷，避免等待使用者關閉錯誤對話框時仍在量測。
+            self.stop_test(on_done=lambda stopped, data_ok: QMessageBox.critical(self, "啟動失敗", str(exc)))
+            return
+        if self._closing:
+            return  # 由 _on_io_done → _continue_close 中斷本輪測試
+
+        self._init_time = time.monotonic()
+        self.test_start_time = None
+        self._match_warning = None
+        self._asking_abort = False
+        self._stopping = False
+        self._fetch_dead = self._data_gap = None
+        self.fetched_v, self.fetched_i, self.fetched_temp = fetch_v, fetch_i, fetch_temp
         with self.data_lock:
             self.time_data.clear()
             for i in range(1, 33):
@@ -2104,11 +2208,6 @@ class BT2152App(QMainWindow):
                 self.i_data[i].clear()
             self.temp_data.clear()
 
-        self.lines_v = {}
-        self.lines_i = {}
-        self._plotted_channels = None  # 下一次更新必須重建曲線
-        self._plot_times = []
-        self.line_temp = None
         self.lbl_temp_value.setText("外部溫度: N/A")
         self.current_interval = interval
 
@@ -2122,58 +2221,7 @@ class BT2152App(QMainWindow):
 
         self.reset_zoom()  # 開始測試時預設自動對齊
 
-        self.fetched_v = self.chk_v.isChecked()
-        self.fetched_i = self.chk_i.isChecked()
-        self.fetched_temp = self.chk_temp.isChecked()
-        fetch_temp = self.fetched_temp
-
-        # CSV 先開：路徑不可寫時儀器還沒開始量測，直接退回即可，不會留下「儀器在跑但沒有
-        # fetch_thread」的死狀態。檔案在測試期間保持開啟，避免每筆資料都重新開關（長測可達數十萬筆）。
-        try:
-            self.csv_file = open(filepath, mode='w', newline='')
-        except OSError as e:
-            self.csv_file = None
-            QMessageBox.critical(self, "無法建立 CSV", f"{filepath}\n{e}")
-            self.stop_test()
-            return
-
-        try:
-            self.csv_writer = csv.writer(self.csv_file)
-            header = ["Time(s)"]
-            for ch in self.active_channels:
-                if self.fetched_v: header.append(f"CH{ch}_V")
-                if self.fetched_i: header.append(f"CH{ch}_uA")
-            if fetch_temp:
-                header.append("Temp_C")
-            self.csv_writer.writerow(header)
-            self.csv_file.flush()
-        except (OSError, ValueError) as e:
-            self._close_csv_file(warn=False)  # 關檔錯誤併入表頭失敗提示。
-            self.stop_test()
-            QMessageBox.critical(self, "CSV 表頭寫入失敗", f"{filepath}\n{e}")
-            return
-
-        active_str = ",".join(map(str, self.active_channels))
-        cmd = (f"INIT:TEST:MATC {test_minutes}, {TEST_OVP_V}, {TEST_UVP_V}, {TEST_RES_OHM}, "
-               f"{interval}, {TEST_CURR_A}, {TEST_OCP_A}, (@{active_str})")
-        inst = self.inst
-
-        def job():  # 背景執行緒
-            inst.write(cmd)
-            # write() 對被拒絕的指令不會拋例外，只會進 error queue，所以必須主動讀回來
-            err = inst.query("SYST:ERR?").strip()
-            if not err.lstrip('+').startswith("0"):
-                raise RuntimeError(f"儀器拒絕測試指令：{err}")
-
-        self._test_active = True
-        self._run_io(job, lambda r, e: self._on_test_started(
-            e, interval, filepath, fetch_temp, expected_total_points))
-
-    def _on_test_started(self, exc, interval, filepath, fetch_temp, expected_total_points):
-        if exc is not None:
-            QMessageBox.critical(self, "啟動失敗", str(exc))
-            self.stop_test()
-            return
+        self.update_plot(force_redraw=True)
         self.fetch_thread = FetchThread(
             self.inst, self.active_channels, interval,
             self.fetched_v, self.fetched_i, fetch_temp,
@@ -2181,7 +2229,8 @@ class BT2152App(QMainWindow):
             self.time_data, self.v_data, self.i_data, self.temp_data,
             expected_total_points=expected_total_points
         )
-        self.fetch_thread.update_signal.connect(self._schedule_plot)
+        self.fetch_thread.update_signal.connect(self._on_fetch_update)
+        self.fetch_thread.recovered_signal.connect(self.on_fetch_recovered)
         self.fetch_thread.error_signal.connect(self.on_fetch_error)
         self.fetch_thread.fatal_signal.connect(self.on_fetch_fatal)
         self.fetch_thread.completed_signal.connect(self.on_fetch_completed)
@@ -2189,12 +2238,9 @@ class BT2152App(QMainWindow):
         self.fetch_thread.start()
         log.info("測試開始 通道數=%d csv=%s", len(self.active_channels), filepath)
 
-        self.test_start_time = time.monotonic()
         self.progress_bar.setValue(0)
-        if self.test_duration:
-            self.progress_timer.start(1000)
-        else:
-            self.progress_timer.stop()
+        self.progress_timer.start(1000)
+        self._update_test_progress()
 
     def _schedule_plot(self):
         # 合併短時間內連續的更新訊號 (補抓/收尾時會連發)，每 ~100ms 最多重繪一次
@@ -2304,38 +2350,84 @@ class BT2152App(QMainWindow):
             try:
                 csv_file.close()
             except (OSError, ValueError) as e:
+                log.exception("CSV 關閉失敗")
                 if warn:
                     QMessageBox.warning(self, "CSV 關閉失敗", f"資料可能未完整儲存：\n{e}")
+                return False
+        return True
+
+    def _on_fetch_update(self):
+        # 第一批可能已累積多點，仍以收到訊號時為準，不回推起算時間。
+        if self._test_active and not self._stopping and self.test_start_time is None:
+            self.test_start_time = time.monotonic()
+            if self._data_gap == self._match_warning:
+                self._data_gap = None
+            self.progress_bar.setFormat("測試進度: %p%" if self.test_duration else "記錄中")
+            self._refresh_status()
+        self._schedule_plot()
 
     def on_fetch_error(self, msg):
-        log.warning("擷取錯誤: %s", msg)
+        if self._stopping or not self._test_active:
+            return
         self._data_gap = msg
         self._refresh_status()
 
+    def on_fetch_recovered(self):
+        self._data_gap = None
+        self._refresh_status()
+
+    def _finish_test(self, reason):
+        ft = self.fetch_thread
+
+        def report(stopped, data_ok):
+            if not stopped:
+                return  # _on_stopped 已提示中斷失敗
+            if data_ok:
+                QMessageBox.information(
+                    self, "測試完成", f"{reason}，測試自動停止。\n"
+                    f"已記錄 {ft.current_offset}／預期 {ft.expected_total_points} 點")
+            else:
+                QMessageBox.warning(self, "資料警告", "儀器已停止，但資料可能不完整。")
+
+        self.stop_test(on_done=report)
+
     def on_fetch_completed(self):
-        # #11 未經真機驗證：沿用總紀錄時間到期的正常停止路徑，成功後才提示。
-        if self._stopping or not self._test_active:
+        if self._closing or self._stopping or not self._test_active or self._fetch_dead:
             return
-        self.stop_test(on_done=lambda stopped, data_ok: stopped and QMessageBox.information(
-            self, "測試完成", "儀器已達記錄上限，自動停止"))
+        self._finish_test("儀器已達記錄上限")
+
+    def _ask_fetch_abort(self, title, msg):
+        ft = self.fetch_thread
+        self._asking_abort = True
+        try:
+            answer = QMessageBox.question(
+                self, title, msg + "\n儀器可能仍在量測，是否立即中斷？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        finally:
+            self._asking_abort = False
+        if (answer == QMessageBox.Yes and self._test_active and not self._stopping
+                and not self._closing and self.fetch_thread is ft):
+            self.stop_test(manual=True)
 
     def on_fetch_fatal(self, msg):
-        if self._stopping or not self._test_active:
+        if self._closing or self._stopping or not self._test_active or self._fetch_dead:
             return
-        self.fetch_thread._fatal_notified = True
-        log.error("擷取中斷(fatal): %s", msg)
-        self.fetch_thread.stop()
-        self.fetch_thread.wait()
-        # 儀器仍在內部記錄，停用自動停止，保留手動中斷按鈕。
-        self.progress_timer.stop()
-        self.test_start_time = None
-        self._fetch_dead = "擷取中斷"
+        ft = self.fetch_thread
+        ft._fatal_notified = True
+        ft.stop()
+        self._fetch_dead = f"擷取中斷（最後成功點 {ft.current_offset * ft.interval} 秒）"
+        log.error("%s：%s", self._fetch_dead, msg)
+        if self.test_start_time is None:
+            self.test_start_time = time.monotonic()
+        self.progress_bar.setFormat("擷取中斷 %p%" if self.test_duration else "擷取中斷")
         self._refresh_status()
-        QMessageBox.warning(self, "擷取中斷", msg + "\n儀器仍在內部記錄；如需停止，請按「中斷測試」或手動處理儀器。")
+        self._ask_fetch_abort("擷取中斷", msg)
 
     def stop_test(self, manual=False, on_done=None, allow_rebuild=False):
         """非同步停止；on_done(stopped, data_ok) 分別回報停止結果與資料完整性。"""
-        if self._io_busy: return
+        if self._io_busy or (self._closing and on_done is None):
+            return
+        should_abort = self._test_active or self._inst_unconfirmed
         log.info("停止測試 manual=%s unconfirmed=%s", manual, self._inst_unconfirmed)
         self._stopping = True
         self.progress_timer.stop()
@@ -2345,71 +2437,76 @@ class BT2152App(QMainWindow):
         csv_file = self.csv_file
         notes = []  # 背景執行緒不能彈窗，警告收集後由 _on_stopped 顯示
 
-        csv_reported = []  # 補抓例外已涵蓋 CSV 失敗時，不再重複補報
-
-        def job():  # 背景執行緒：等擷取執行緒結束後才可使用同一個 VISA session
-            if ft is not None:
-                ft.wait()
-                # 補抓必須在 ABORt 前；檔案身分避免啟動失敗時誤用上一輪的 fetch_thread。
-                if (csv_file is not None and ft.csv_file is csv_file
-                        and (manual or not ft._fatal_error) and not ft._csv_error):
+        def job():
+            if ft is not None and not ft.wait(60000):
+                raise TimeoutError("等候擷取執行緒結束逾時，未送出 ABORt。")
+            # 僅本輪檔案可補抓。重試中斷必須先核對序號，不再補抓。
+            if (not allow_rebuild and ft is not None and csv_file is not None
+                    and ft.csv_file is csv_file):
+                if ft._csv_error:
+                    notes.append(("CSV 寫入失敗", "停止前最後一批資料寫入 CSV 失敗，檔案可能不完整。"))
+                elif ft._fatal_error and not manual:
+                    notes.append(("停止補抓略過", "擷取通訊失敗，最後一段資料可能未擷取。"))
+                else:
+                    # 只有明確手動停止可越過通訊 fatal。補抓失敗仍要中斷儀器。
+                    deadline = time.monotonic() + self.BACKFILL_MAX_S
                     try:
-                        for _ in range(1024):
-                            # 僅明確手動停止可越過通訊 fatal；不重設 fatal、不重啟背景擷取。
-                            # 任一例外即離開補抓，仍繼續送 ABORt；CSV fatal 永遠不可補抓。
-                            if not ft._fetch_once(allow_comm_fatal=manual):
-                                if ft._csv_error:
-                                    raise OSError("CSV 寫入失敗，補抓資料可能未完整儲存。")
+                        while True:
+                            progressed = ft._fetch_once(allow_comm_fatal=manual)
+                            if ft._csv_error:
+                                raise OSError("CSV 寫入失敗，補抓資料可能未完整儲存。")
+                            if time.monotonic() >= deadline:
+                                notes.append(("停止補抓未完成", f"補抓已達 {self.BACKFILL_MAX_S} 秒，可能仍有未擷取資料。"))
                                 break
-                        else:
-                            notes.append(("停止補抓未完成", "已達 1024 批補抓上限，可能仍有未擷取資料。"))
+                            if not progressed:
+                                break
                     except Exception as e:
                         notes.append(("停止補抓失敗", f"最後資料可能未完整擷取：\n{e}"))
-                        if ft._csv_error: csv_reported.append(True)
-            # 停止期間發生的通訊 fatal 也會被 on_fetch_fatal 忽略，且非手動停止不補抓，在這裡補報。
-            if (ft is not None and csv_file is not None and ft.csv_file is csv_file
-                    and ft._fatal_error and not ft._csv_error
-                    and not ft._fatal_notified and not manual):
-                notes.append(("停止補抓略過", "停止時擷取通訊失敗，最後一段資料可能未擷取，CSV 可能不完整。"))
-            # 停止期間發生的 CSV fatal 會被 on_fetch_fatal 忽略，在這裡補報。
-            if ft is not None and ft._csv_error and not ft._fatal_notified and not csv_reported:
-                notes.append(("CSV 寫入失敗", "停止前最後一批資料寫入 CSV 失敗，檔案可能不完整。"))
-            if self.inst is not None:
-                errors = self._abort_inst(allow_rebuild)
-                if errors:
-                    log.warning("ABORt 後儀器錯誤：%s", "; ".join(errors))
+            if should_abort:
+                return self._abort_inst(allow_rebuild)
 
-        self._run_io(job, lambda r, e: self._on_stopped(e, notes, on_done))
+        def finished(errors, exc):
+            def report(stopped, data_ok):
+                # 先完成本機清理。Measuring 已歸零的佇列錯誤另行顯示，不影響資料完整性。
+                if errors:
+                    text = "ABORt 後儀器錯誤：" + "; ".join(errors)
+                    log.warning(text)
+                    QMessageBox.warning(self, "儀器已停止", text)
+                if on_done:
+                    on_done(stopped, data_ok)
+
+            self._on_stopped(exc, notes, report)
+
+        self._run_io(job, finished)
 
     def _abort_inst(self, allow_rebuild):
-        """背景執行緒：送 ABORt 並回傳儀器錯誤。"""
-        try:
-            self.inst.write("ABORt")
-        except Exception:
-            if not allow_rebuild:
-                raise
-            # 僅未確認狀態的手動重試可重建；此時擷取執行緒已停止。
+        """背景執行緒：送 ABORt，確認 Measuring 歸零後再讀錯誤佇列。"""
+        inst = self.inst
+        if allow_rebuild:
             self._cal_valid = False
-            self.inst.resync()
-            self.inst.write("ABORt")
-        return _read_instrument_errors(self.inst)
+            inst.resync()
+        inst.write("ABORt")
+        if not _wait_not_measuring(inst, 5):
+            raise TimeoutError("ABORt 後 5 秒儀器仍在量測。")
+        return _read_instrument_errors(inst)
 
     def _on_stopped(self, exc, notes, on_done):
+        self._inst_unconfirmed = exc is not None
+        if exc is None:
+            self._test_active = False
+            self._fetch_dead = self._data_gap = None
+            self._init_time = self.test_start_time = None
+            self.progress_bar.setFormat("測試進度: %p%")
+        # wait 逾時時擷取執行緒仍可能寫檔，留待重試確認結束後再關。
+        ft = getattr(self, 'fetch_thread', None)
+        closed = (ft is None or not ft.isRunning()) and self._close_csv_file()
         for title, text in notes:
             QMessageBox.warning(self, title, text)
         if exc is not None:
-            log.error("ABORt 失敗，儀器狀態未確認", exc_info=exc)
-            self._inst_unconfirmed = True
-            self._close_csv_file()
-            QMessageBox.warning(self, "中斷失敗", f"ABORt 傳送失敗，儀器狀態未確認；擷取已停止、CSV 已關閉。請重按「中斷測試」重試或手動處理儀器：\n{exc}")
-            if on_done: on_done(False, not notes)
-            return
-        self._inst_unconfirmed = False
-        self._test_active = False
-        self._fetch_dead = None
-        self._data_gap = None
-        self._close_csv_file()
-        if on_done: on_done(True, not notes)
+            log.error("中斷失敗，儀器狀態未確認", exc_info=exc)
+            QMessageBox.warning(self, "中斷失敗", f"儀器狀態未確認，請重按「中斷測試」重試或手動處理儀器：\n{exc}")
+        if on_done:
+            on_done(exc is None, closed and not notes)
 
     def closeEvent(self, event):
         if self._force_close:
@@ -2745,6 +2842,7 @@ def _selftest_start_stop():
             for unconfirmed in (False, True):
                 gui = _mock_gui(inst=MockInstrument(), active_channels=active, _cal_valid=cal_valid,
                                 _inst_unconfirmed=unconfirmed, _test_active=True)
+                gui._close_csv_file.return_value = True
                 done = Mock()
                 BT2152App._on_stopped(gui, None, [], done)
                 done.assert_called_once_with(True, True)
@@ -2766,39 +2864,317 @@ def _selftest_start_stop():
         BT2152App._on_stopped(gui, None, [("警告", "資料不完整")], done)
     done.assert_called_once_with(True, False)
 
-    # ABORt 重開 session 成功與失敗都撤銷舊校準。
-    for fail in (False, True):
-        inst = Mock()
-        inst.write.side_effect = [OSError("中斷失敗"), None]
-        inst.query.side_effect = ['-200,"Execution error"', '+0,"No error"']
-        inst.resync.side_effect = OSError("連線失敗") if fail else None
-        gui = _mock_gui(inst=inst, _cal_valid=True)
-        try:
-            errors = BT2152App._abort_inst(gui, True)
-        except OSError:
-            assert fail
-        else:
-            assert not fail and errors == ['-200,"Execution error"']
-        inst.resync.assert_called_once_with()
-        assert gui._cal_valid is False
+    # 同步跑真正的 job 與回呼，僅略過執行緒排程；記錄每一筆 write。
+    def make_gui():
+        inst = MockInstrument()
+        inst.write = Mock(wraps=inst.write)
+        gui = _mock_gui(inst=inst, _cal_valid=True, active_channels=channels,
+                        data_lock=threading.Lock(), time_data=deque([42]), pinned_markers=[42],
+                        fetched_v=False, fetched_i=True, fetched_temp=False)
+        gui.filepath_input.text.return_value = "selftest.csv"
+        gui.interval_input.text.return_value = "5"
+        gui.duration_input.text.return_value = "00:00:30"
+        gui.chk_v.isChecked.return_value = True
+        gui.chk_i.isChecked.return_value = gui.chk_temp.isChecked.return_value = False
+        gui.v_data = {ch: deque([3.7]) for ch in range(1, 33)}
+        gui.i_data = {ch: deque([0]) for ch in range(1, 33)}
+        gui._clear_all_markers.side_effect = gui.pinned_markers.clear
+        gui.FIRST_DATA_WARN_S = BT2152App.FIRST_DATA_WARN_S
+        gui.BACKFILL_MAX_S = BT2152App.BACKFILL_MAX_S
+        gui.progress_timer = QTimer()
+        for name in ("start_test", "_on_test_started", "_on_fetch_update", "_update_test_progress",
+                     "_close_csv_file", "on_fetch_error", "on_fetch_recovered", "on_fetch_fatal",
+                     "_ask_fetch_abort", "on_fetch_completed", "_finish_test", "stop_test",
+                     "_on_stopped", "_abort_inst", "_refresh_status", "_refresh_controls"):
+            setattr(gui, name, getattr(BT2152App, name).__get__(gui))
 
-    # #11：停止中或測試未啟動時忽略完成訊號；正常停止成功才提示。
-    for stopping, active in ((True, True), (True, False), (False, False), (False, True)):
-        gui = _mock_gui(_stopping=stopping, _test_active=active)
-        with patch.object(QMessageBox, "information") as information:
-            BT2152App.on_fetch_completed(gui)
-            if stopping or not active:
-                gui.stop_test.assert_not_called()
+        def run_io(fn, cb):
+            try:
+                result = fn()
+            except Exception as exc:
+                cb(None, exc)
             else:
-                gui.stop_test.assert_called_once()
-                on_done = gui.stop_test.call_args.kwargs["on_done"]
-                on_done(False, True)
-                information.assert_not_called()
-                on_done(True, True)
-                information.assert_called_once_with(
-                    gui, "測試完成", "儀器已達記錄上限，自動停止")
-            if stopping or not active:
-                information.assert_not_called()
+                cb(result, None)
+            gui._refresh_controls()
+            gui._refresh_status()
+
+        gui._run_io.side_effect = run_io
+        return gui
+
+    def writes(gui):
+        return [c.args[0] for c in gui.inst.write.call_args_list]
+
+    def check_preserved(gui):
+        assert list(gui.time_data) == gui.pinned_markers == [42]
+        assert list(gui.v_data[2]) == [3.7] and not gui.fetched_v and gui.fetched_i
+        gui.update_plot.assert_not_called()
+        gui._clear_all_markers.assert_not_called()
+        assert gui.csv_file is None and not gui._test_active
+
+    def advance(seconds):
+        clock.return_value += seconds
+
+    with (patch.object(time, "monotonic", return_value=100.0) as clock,
+          patch.object(time, "sleep", side_effect=advance),
+          patch.object(FetchThread, "start") as launch,
+          patch.object(os.path, "isfile", return_value=False) as exists,
+          patch("builtins.open") as create,
+          patch.object(QMessageBox, "warning") as warn,
+          patch.object(QMessageBox, "critical") as critical,
+          patch.object(QMessageBox, "information") as info,
+          patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask,
+          patch.object(log, "warning") as logged,
+          patch.object(log, "error"), patch.object(log, "exception")):
+        for field in ("_closing", "_io_busy", "_worker", "_test_active", "_target_dirty"):
+            gui = make_gui()
+            setattr(gui, field, True)
+            gui.start_test()
+            gui.filepath_input.text.assert_not_called()
+        gui = make_gui()
+        exists.return_value = True
+        with patch.object(os.path, "getsize", return_value=1):
+            ask.side_effect = lambda *_: setattr(gui, "_closing", True) or QMessageBox.Yes
+            gui.start_test()
+            ask.side_effect = None
+        exists.return_value = False
+        assert gui._closing and not writes(gui)
+        gui = make_gui()
+        gui.duration_input.text.return_value = ""
+        info.side_effect = lambda *_: setattr(gui, "_target_dirty", True)
+        gui.start_test()
+        info.side_effect = None
+        info.reset_mock()
+        assert gui._target_dirty and not writes(gui)
+        create.assert_not_called()
+
+        for step in ("open", "write", "flush"):
+            gui = make_gui()
+            f = create.return_value = Mock()
+            target = create if step == "open" else getattr(f, step)
+            target.side_effect = OSError(step)
+            critical.reset_mock()
+            gui.start_test()
+            target.side_effect = None
+            critical.assert_called_once()
+            check_preserved(gui)
+            gui.btn_start.setEnabled.assert_not_called()
+            assert not writes(gui)
+            if step != "open":
+                f.close.assert_called_once_with()
+
+        # INIT 前檢查失敗不送任何指令；-213 即使 Measuring=1 也不可中斷。
+        for error in ("busy", "precheck", -213, -221, -222):
+            gui = make_gui()
+            f = create.return_value = Mock()
+            if error == "busy":
+                gui.inst._test_start = 1
+            elif error == "precheck":
+                gui.inst.query = Mock(side_effect=TimeoutError())
+            else:
+                def reject(cmd):
+                    gui.inst._errors.append(f'{error},"rejected"')
+                    if error == -213:
+                        gui.inst._test_start = 1
+                gui.inst.write.side_effect = reject
+            gui.start_test()
+            check_preserved(gui)
+            f.close.assert_called_once_with()
+            assert not gui._inst_unconfirmed
+            gui.btn_start.setEnabled.assert_called_with(True)
+            sent = writes(gui)
+            if isinstance(error, int):
+                assert len(sent) == 1 and sent[0].startswith("INIT:TEST:MATC")
+            else:
+                assert not sent
+        launch.assert_not_called()
+
+        # -222 但確實啟動，或送出後通訊失敗，均需嘗試 ABORt。
+        for fault in ("measuring", "write", "read", "read+abort"):
+            gui = make_gui()
+            inst = gui.inst
+
+            def fail_start(cmd):
+                if cmd == "ABORt" and fault == "read+abort":
+                    raise OSError("abort")
+                MockInstrument.write(inst, cmd)
+                if cmd.startswith("INIT"):
+                    if fault == "write":
+                        raise TimeoutError("write")
+                    if fault == "measuring":
+                        inst._errors.append('-222,"clipped"')
+                    else:
+                        inst.query = Mock(side_effect=[TimeoutError("read"), "0", '0,"ok"'])
+
+            inst.write.side_effect = fail_start
+            gui.start_test()
+            sent = writes(gui)
+            assert len(sent) == 2 and sent[0].startswith("INIT:") and sent[1] == "ABORt"
+            assert gui._inst_unconfirmed == gui._test_active == (fault == "read+abort")
+            assert gui.csv_file is None
+
+        # 殘留錯誤記原文、無 *CLS；匹配 60 秒不計入設定的 30 秒。
+        gui = make_gui()
+        residual = '-200,"residual"'
+        gui.inst._errors.append(residual)
+        logged.reset_mock()
+        gui.start_test()
+        ft = gui.fetch_thread
+        ft._fetch_once = Mock(return_value=False)
+        assert len(writes(gui)) == 1 and writes(gui)[0].startswith("INIT:")
+        assert residual in logged.call_args.args
+        assert not gui.pinned_markers and not gui.time_data and gui.fetched_v
+        assert gui.progress_timer.isActive() and gui._init_time == clock()
+        advance(60)
+        gui._update_test_progress()
+        gui.progress_bar.setFormat.assert_called_with("匹配中 01:00")
+        assert gui.test_start_time is None and len(writes(gui)) == 1
+        ft.current_offset = 3
+        ft.update_signal.emit()
+        assert gui.test_start_time == clock()
+        ft.error_signal.emit("暫時斷線")
+        assert gui._data_gap and "#d1a04a" in gui.lbl_conn_status.setStyleSheet.call_args.args[0]
+        ft.recovered_signal.emit()
+        assert gui._data_gap is None and "#4db06e" in gui.lbl_conn_status.setStyleSheet.call_args.args[0]
+        advance(29)
+        ft.update_signal.emit()
+        gui._update_test_progress()
+        assert len(writes(gui)) == 1
+        advance(1)
+        gui._update_test_progress()
+        assert writes(gui)[1:] == ["ABORt"] and not gui._test_active
+        assert gui._init_time is gui.test_start_time is None
+        info.assert_called_once()
+        assert info.call_args.args[1] == "測試完成" and "已記錄 3／預期 12 點" in info.call_args.args[2]
+
+        gui = make_gui()
+        gui.duration_input.text.return_value = ""
+        gui.start_test()
+        assert gui.progress_timer.isActive()
+        logged.reset_mock()
+        advance(900)
+        gui._update_test_progress()
+        gui._update_test_progress()
+        logged.assert_called_once()
+        assert gui._data_gap and len(writes(gui)) == 1
+        gui.fetch_thread.update_signal.emit()
+        assert gui._data_gap is None
+        gui.stop_test()
+
+        # 確認停止與資料完整性分開：只有兩者成功才顯示測試完成。
+        for fault in ("timeout", "close", "csv", "stuck", "parse", "comm", "queue", None):
+            gui = make_gui()
+            f = create.return_value = Mock()
+            gui.start_test()
+            ft = gui.fetch_thread
+            ft._fetch_once = Mock(return_value=False)
+            if fault == "timeout":
+                ft._fetch_once.side_effect = lambda **kw: advance(10) or True
+            elif fault == "close":
+                f.close.side_effect = OSError("close")
+            elif fault == "csv":
+                ft._csv_error = ft._fatal_error = True
+            elif fault == "stuck":
+                gui.inst.write.side_effect = lambda cmd: None
+            elif fault in ("parse", "comm"):
+                gui.inst.query = Mock(side_effect=["0", "bad" if fault == "parse" else OSError()])
+            elif fault == "queue":
+                gui.inst._errors.append('-200,"sensor"')
+            info.reset_mock()
+            warn.reset_mock()
+            logged.reset_mock()
+            before = clock()
+            ft.completed_signal.emit()
+            assert writes(gui)[1:] == ["ABORt"]
+            if fault in ("stuck", "parse", "comm"):
+                assert gui._inst_unconfirmed and warn.call_args.args[1] == "中斷失敗"
+                gui.btn_start.setEnabled.assert_called_with(False)
+                gui.btn_stop.setEnabled.assert_called_with(True)
+                if fault == "stuck":
+                    assert clock() - before == 5
+            else:
+                assert not gui._inst_unconfirmed and not gui._test_active
+            if fault == "timeout":
+                assert clock() - before == 30 and ft._fetch_once.call_count == 3
+            if fault in ("timeout", "close", "csv"):
+                assert "儀器已停止，但資料可能不完整" in warn.call_args.args[2]
+            if fault == "queue":
+                assert "sensor" in warn.call_args.args[2] and "sensor" in logged.call_args.args[0]
+            if fault in ("queue", None):
+                info.assert_called_once()
+                assert info.call_args.args[1] == "測試完成"
+            else:
+                info.assert_not_called()
+
+        # 等待逾時不能搶 session 或關檔；重試先核身，序號不同不送 ABORt。
+        gui = make_gui()
+        gui.start_test()
+        ft = gui.fetch_thread
+        ft.wait = Mock(return_value=False)
+        ft.isRunning = Mock(return_value=True)
+        ft._fetch_once = Mock()
+        gui.stop_test(manual=True)
+        ft.wait.assert_called_once_with(60000)
+        assert gui._inst_unconfirmed and len(writes(gui)) == 1 and gui.csv_file is ft.csv_file
+        ft.wait.return_value = True
+        ft.isRunning.return_value = False
+        gui.inst.resync = Mock(side_effect=_IdentityMismatch("序號不符"))
+        gui.stop_test(allow_rebuild=True)
+        gui.inst.resync.assert_called_once_with()
+        assert gui._inst_unconfirmed and not gui._cal_valid and len(writes(gui)) == 1
+        gui.inst.resync.side_effect = None
+        gui.stop_test(allow_rebuild=True)
+        assert not gui._inst_unconfirmed and writes(gui)[1:] == ["ABORt"]
+        ft._fetch_once.assert_not_called()
+        gui.stop_test()
+        assert writes(gui)[1:] == ["ABORt"]
+
+        # fatal 前有／無資料皆保留期限；拒絕中斷後，期限只問一次。
+        for offset in (0, 4):
+            gui = make_gui()
+            gui.start_test()
+            ft = gui.fetch_thread
+            ft.current_offset = offset
+            if offset:
+                ft.update_signal.emit()
+                advance(5)
+            ask.reset_mock()
+            info.reset_mock()
+            ft._fatal_error = True
+            ft.fatal_signal.emit("通訊失敗")
+            assert f"{offset * 5} 秒" in gui._fetch_dead and gui.progress_timer.isActive()
+            assert ask.call_count == 1 and ask.call_args.args[-1] == QMessageBox.No
+            advance(25 if offset else 30)
+            gui._update_test_progress()
+            gui._update_test_progress()
+            assert ask.call_count == 2 and "總紀錄時間" in ask.call_args.args[1]
+            assert len(writes(gui)) == 1 and gui._test_active
+            info.assert_not_called()
+            gui.stop_test()
+            assert gui._fetch_dead is None
+
+        gui = make_gui()
+        gui.start_test()
+        ft = gui.fetch_thread
+        ft._fetch_once = Mock(return_value=False)
+        ask.return_value = QMessageBox.Yes
+        ft._fatal_error = True
+        ft.fatal_signal.emit("通訊失敗")
+        ft._fetch_once.assert_called_once_with(allow_comm_fatal=True)
+        assert writes(gui)[1:] == ["ABORt"]
+
+        gui = make_gui()
+        gui.inst.write.side_effect = lambda cmd: setattr(gui, "_closing", True)
+        gui.start_test()
+        assert gui._test_active and gui.fetch_thread is None
+        gui.stop_test()
+        assert len(writes(gui)) == 1
+        gui.stop_test(on_done=Mock())
+        assert writes(gui)[1:] == ["ABORt"]
+
+    for stopping, active in ((True, True), (True, False), (False, False)):
+        gui = _mock_gui(_stopping=stopping, _test_active=active)
+        BT2152App.on_fetch_completed(gui)
+        gui._finish_test.assert_not_called()
     print("_selftest_start_stop 全部通過")
 
 
