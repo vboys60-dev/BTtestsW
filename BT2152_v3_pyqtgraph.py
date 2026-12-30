@@ -190,6 +190,7 @@ class _PollingThread(QThread):
         super().__init__()
         self.inst = inst
         self._cancelled = False
+        self.issued = False  # 已送出 INIT／CAL，取消後才需要 ABORt
 
     def stop(self):
         self._cancelled = True
@@ -267,6 +268,9 @@ class OcvThread(_PollingThread):
                 raise ValueError(f"無法判讀授權通道數（須為 1–32）：{license_reply!r}")
 
             chanlist = f"(@1:{channel_count})"
+            if self._cancelled:
+                return
+            self.issued = True
             self.inst.write(f"INIT:TEST:OCV 4.5, 0.5, 0.01, 1, {chanlist}")
             if not self._wait_available("SENS:OCV:AVAI?", OCV_WAIT_TIMEOUT_S):
                 return
@@ -313,10 +317,15 @@ class InSituThread(_PollingThread):
             active_str = ",".join(map(str, self.active_channels))
             
             _ensure_idle(self.inst, "In Situ 校準前")
+            if self._cancelled:
+                return
             self.inst.write(f"CONF:INS:CURR {self.cal_level}")
             errors = _read_instrument_errors(self.inst)
             if errors:
                 raise RuntimeError("設定 In Situ 校準電流失敗：" + "; ".join(errors))
+            if self._cancelled:
+                return
+            self.issued = True
             self.inst.write(f"CAL:WIRE:RES:INS (@{active_str})")
             if not self._wait_available("SENS:WIRE:RES:AVAI?", INSITU_WAIT_TIMEOUT_S):
                 return
@@ -1601,6 +1610,8 @@ class BT2152App(QMainWindow):
         worker, self._worker = self._worker, None
         if worker is not None and not worker.wait(2000):
             log.warning("背景執行緒結束後 2 秒仍未回收：%s", type(worker).__name__)
+        if self._closing and isinstance(worker, _PollingThread) and worker._cancelled and worker.issued:
+            self._test_active = True
         self._refresh_controls()
         self._refresh_status()
         self._continue_close()
@@ -2591,10 +2602,16 @@ class BT2152App(QMainWindow):
     def _abort_inst(self, allow_rebuild):
         """背景執行緒：送 ABORt，確認 Measuring 歸零後再讀錯誤佇列。"""
         inst = self.inst
+        ft = getattr(self, "fetch_thread", None)
         if allow_rebuild:
             self._cal_valid = False
             inst.resync()
+            if ft is not None:
+                ft._needs_resync = False
         inst.write("ABORt")
+        if not allow_rebuild and ft is not None and ft._needs_resync:
+            inst.resync()
+            ft._needs_resync = False
         if not _wait_not_measuring(inst, 5):
             raise TimeoutError("ABORt 後 5 秒儀器仍在量測。")
         return _read_instrument_errors(inst)
@@ -2639,9 +2656,8 @@ class BT2152App(QMainWindow):
         self._closing = True
         self._close_timer.start(self.CLOSE_TIMEOUT_MS)
         if cancel_worker:
-            # 取消 OCV／校準：那是本程式啟動的操作，之後要送 ABORt 並確認。
+            # 取消 OCV／校準；是否需要 ABORt 交由 _on_worker_done 依 worker.issued 判斷。
             worker.stop()
-            self._test_active = True
         self._refresh_controls()
         self._refresh_status()
         self._continue_close()
@@ -3229,6 +3245,29 @@ def _selftest_start_stop():
         gui.stop_test()
         assert writes(gui)[1:] == ["ABORt"]
 
+        # 補抓或擷取逾時後 _needs_resync=True 時，_abort_inst(allow_rebuild=False) 須先 resync 再確認 Measuring。
+        gui = make_gui()
+        gui.start_test()
+        ft = gui.fetch_thread
+        ft._fatal_error = True
+        ft._needs_resync = True
+        seq = []
+        orig_write, orig_query = gui.inst.write, gui.inst.query
+        gui.inst.write = Mock(side_effect=lambda cmd: (seq.append(("W", cmd)), orig_write(cmd))[-1])
+        gui.inst.query = lambda cmd: (seq.append(("Q", cmd)), orig_query(cmd))[-1]
+        gui.inst.resync = Mock(side_effect=lambda: seq.append(("R", "resync")))
+        gui.stop_test()
+        assert not ft._needs_resync and not gui._inst_unconfirmed
+        assert seq.index(("W", "ABORt")) < seq.index(("R", "resync")) < seq.index(("Q", "STAT:OPER:COND?")), seq
+        gui = make_gui()
+        gui.start_test()
+        ft = gui.fetch_thread
+        ft._fatal_error = True
+        ft._needs_resync = True
+        gui.inst.resync = Mock(side_effect=OSError("重同步失敗"))
+        gui.stop_test()
+        assert gui._inst_unconfirmed and gui._test_active
+
         # fatal 前有／無資料皆保留期限；拒絕中斷後，期限只問一次。
         for offset in (0, 4):
             gui = make_gui()
@@ -3473,7 +3512,7 @@ def _selftest_lifecycle_gui():
         assert sent.count("ABORt") == 0 and "INIT:TEST:OCV 4.5, 0.5, 0.01, 1, (@1:32)" not in sent
         assert app._worker is None and not app.isVisible()
 
-        # (6) OCV／校準中關窗：取消輪詢、送 ABORt 一次、約 12 秒內完成。
+        # (6) OCV／校準中關窗：已送出 INIT／CAL 後取消輪詢、送 ABORt 一次；守門階段關窗不送 ABORt。
         for kind in ("OCV", "校準"):
             app = ready_app(cal=False) if kind == "校準" else new_app()
             if kind == "OCV":
@@ -3483,14 +3522,31 @@ def _selftest_lifecycle_gui():
                 app.start_in_situ()
                 assert isinstance(app._worker, InSituThread)
             thread = app._worker
+            pump(lambda: thread.issued, 10, f"{kind} 已送出指令")
             sent.clear()
             t0 = time.time()
-            assert app.close() is False and app._closing and app._test_active
+            assert app.close() is False and app._closing
             assert not app.btn_stop.isEnabled() and not app.btn_start.isEnabled()
             pump(lambda: app._force_close, 15, f"{kind} 中關窗")
             assert time.time() - t0 < 12, time.time() - t0
             assert sent.count("ABORt") == 1 and not thread.isRunning()
             assert app._worker is None and not app._io_busy
+
+        for kind in ("OCV", "校準"):
+            app = ready_app(cal=False)
+            with patch(f"{__name__}._is_measuring", return_value=True):
+                if kind == "OCV":
+                    app.start_ocv()
+                    pump(lambda: app._worker is not None, 10, "OCV 守門執行緒")
+                else:
+                    app.start_in_situ()
+                thread = app._worker
+                assert isinstance(thread, _PollingThread) and not thread.issued
+                sent.clear()
+                assert app.close() is False and app._closing
+                pump(lambda: app._force_close, 15, f"{kind} 守門中關窗")
+                assert sent.count("ABORt") == 0 and not thread.isRunning()
+                assert app._worker is None and not app._io_busy
 
         # (7) 測試中關窗：停止一次、所有執行緒結束；INIT 進行中關窗也會停止剛啟動的測試。
         for during_init in (False, True):

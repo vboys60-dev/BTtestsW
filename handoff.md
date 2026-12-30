@@ -35,7 +35,7 @@ Keysight BT2152A/B 電池阻抗/漏電流測試儀控制程式（PyQt5 + pyvisa�
 - **關窗狀態機 `closeEvent()` → `_continue_close()`**（未經真機驗證）：非同步關窗，由 `closeEvent`、`_on_io_done`、`_on_worker_done` 共同推進；不留無參數阻塞 `wait()`。
   - 設 `_closing=True` 並啟動 30 秒 `_close_timer`（`_on_close_timeout` 處理無法取消的 `_worker`，如 VISA 搜尋，逾時後恢復可操作）。
   - 閒置關窗直接 `_finish_close()`（`inst.close()`＋`_force_close=True`），**不送 `ABORt`**。
-  - OCV／校準中關窗：確認後停止 `_PollingThread` 並設 `_test_active=True`，待執行緒結束後走 `stop_test()` 送 `ABORt` 確認停機。
+  - OCV／校準中關窗：確認後停止 `_PollingThread`，僅於已送出 `INIT`/`CAL`（`worker.issued` 為真）時於 `_on_worker_done` 設 `_test_active=True` 再走 `stop_test()` 送 `ABORt` 確認停機；守門階段關窗不送 `ABORt`。
   - 測試中關窗：走 `stop_test(on_done=_on_close_stopped)`。
   - `_inst_unconfirmed` 時顯示三選一對話框（重試中斷／強制關閉／取消）；重試中斷以 `stop_test(manual=False, allow_rebuild=True, on_done=_on_close_stopped)` 執行（不補抓資料，先 `resync()` 核對序號再 `ABORt`）。
 - **Thread**：
@@ -195,7 +195,7 @@ python3 probe_bt2152.py --drain-errors          # 讀出並清除錯誤佇列（
 - **T2（共用契約與地基）**：建立 `VisaLink`、`_StartRejected`、`_IdentityMismatch`、SCPI helper（`_drain_errors`/`_is_measuring`/`_wait_not_measuring`/`_ensure_idle`）、`_refresh_controls`/`_refresh_status`、`lbl_identity`、`_on_target_changed`、表格 `NoEditTriggers`、`MockInstrument` 更新與 7 組自檢拆分。
 - **T3（`FetchThread`）**：全查詢走 `_query()` 逾時隔離與 `resync()` 重讀、只勾電壓/只勾電流/雙勾取小值、點數倒退檢查、數值範圍檢查與重同步後單點 NaN 容錯、溫度異常隔離與錯誤節流（第 1 次與每 100 次）、斷線 10 秒重試至 600 秒才 fatal、`recovered_signal`、CSV 電壓 `.6f`。
 - **T4（`OcvThread`/`InSituThread`）**：移除 `*CLS` 改用 `_ensure_idle()`、輪詢每 5 秒讀 `SYST:ERR?` 快速失敗、OCV 依 `SYST:LIC:CAT?` 查通道並以 `TEST_OVP_V`（4.3V）為入選上限、`InSituThread` 送 `CONF` 後立即讀錯、驗值失敗附儀器錯誤。
-- **T5（啟停／fatal／計時）**：CSV 開檔與表頭成功才設 `_test_active` 並送 `INIT`（失敗不動舊圖與儀器）、`INIT` 錯誤區分 `-213`/未啟動與已啟動、首筆資料到達才起算總時長（匹配超 900 秒警告）、補抓總時限 30 秒、`ABORt` 後確認 Measuring 歸零、區分完成與資料不完整警告、fatal 保留期限但不自動 `ABORt`。
+- **T5（啟停／fatal／計時）**：CSV 開檔與表頭成功才設 `_test_active` 並送 `INIT`（失敗不動舊圖與儀器）、`INIT` 錯誤區分 `-213`/未啟動與已啟動、首筆資料到達才起算總時長（匹配超 900 秒警告）、補抓總時限 30 秒、`ABORt` 後若 session 待同步則先 `resync()` 再確認 Measuring 歸零、區分完成與資料不完整警告、fatal 保留期限但不自動 `ABORt`。
 - **T6（連線／回呼／關窗）**：入口全面守門、搜尋結果未變不撤銷校準、OCV 排除/NaN 顯示、完整非同步關窗狀態機（`_continue_close`/`_ask_close_unconfirmed`/`_on_close_timeout`）、閒置關窗 0 次 `ABORt`。
 - **T7（標記線）**：選用未被佔用的 `MARKER_COLORS`、NaN 顯示 `N/A`。
 
